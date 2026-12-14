@@ -417,6 +417,25 @@ pub enum CliCommand {
     /// `~/.config/croft/`: an existing croft value always wins, so running
     /// this twice changes nothing the second time. Keys and commands croft
     /// has no equivalent for are listed rather than dropped silently.
+    /// Open a workspace in an installed graphical Code - OSS/VS Code workbench.
+    /// This delegates VS Code APIs, extensions and webviews to that workbench;
+    /// the default croft editor remains terminal-native.
+    Vscode {
+        /// Workspace directory or file (default: current directory).
+        workspace: Option<PathBuf>,
+        /// Graphical editor executable (default: discover code-oss/codium/code).
+        #[arg(long)]
+        program: Option<PathBuf>,
+        /// Wait until the graphical workbench closes.
+        #[arg(long, default_value_t = false)]
+        wait: bool,
+        /// Open in a new graphical window.
+        #[arg(long, default_value_t = false)]
+        new_window: bool,
+        /// Explicit extension installation directory for the graphical editor.
+        #[arg(long)]
+        extensions_dir: Option<PathBuf>,
+    },
     ImportVscode {
         /// The VS Code user directory to read (default: auto-detected).
         #[arg(long)]

@@ -168,6 +168,7 @@ mod view_ipc;
 mod vim;
 mod voice;
 mod vscode_extensions;
+mod vscode_workbench;
 mod vscode_theme;
 mod web;
 mod widgets;

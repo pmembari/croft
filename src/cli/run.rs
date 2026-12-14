@@ -465,6 +465,19 @@ impl Cli {
                 Ok(())
             }
             Some(CliCommand::SetupCross { yes }) => setup_cross(yes),
+            Some(CliCommand::Vscode {
+                workspace,
+                program,
+                wait,
+                new_window,
+                extensions_dir,
+            }) => crate::vscode_workbench::run(
+                workspace.as_deref(),
+                program.as_deref(),
+                wait,
+                new_window,
+                extensions_dir.as_deref(),
+            ),
             Some(CliCommand::ImportVscode { from, dry_run }) => {
                 end_quietly_when_stdout_closes();
                 import_vscode(from, dry_run)
