@@ -365,6 +365,42 @@ syn_tag = "#bbb529"
 syn_fg = "#a9b7c6"
 ansi = ["#000000","#ff6b68","#a8c023","#d6bf55","#5394ec","#ae8abe","#299999","#999999","#555555","#ff8785","#a8c023","#ffff00","#7eaef4","#ff99ff","#6cdada","#ffffff"]
 
+
+# TUI Platform workbench palette: aligned to Harbor/S3/STAC navigation.
+# Uses native layered surfaces and small icon-first Chromium-style controls;
+# no Chromium renderer or browser process is required by this theme.
+[[themes]]
+id = "tui-platform-chromium"
+label = "TUI Platform Chromium"
+background = "#151e27"
+accent = "#70d9cd"
+selection = "#274953"
+search = "#202d38"
+button = "#167c76"
+gradient = false
+surfaces = true
+chrome = "#1b2935"
+raised = "#263b46"
+hairline = "#40535f"
+fg_muted = "#9ab3bf"
+tab_strip = "#1b2935"
+tab_inactive = "#202e3a"
+tab_active = "#151e27"
+tab_hover = "#2d4150"
+tab_close_pill = "#38525e"
+osk_key = "#273b46"
+osk_special = "#1b2935"
+osk_armed = "#167c76"
+syn_comment = "#88a3ad"
+syn_keyword = "#c9a7f5"
+syn_string = "#a9d68e"
+syn_constant = "#efad83"
+syn_function = "#80c9f0"
+syn_type = "#ead391"
+syn_tag = "#f0a09b"
+syn_fg = "#e1e9ed"
+ansi = ["#151e27","#ec8580","#a9d68e","#ead391","#80c9f0","#c9a7f5","#70d9cd","#e1e9ed","#536675","#f6a4a0","#c4ecae","#f5e2a8","#abdfff","#dfc6ff","#93eee4","#ffffff"]
+
 # --- Croft Light: the first-party light theme (#207). The chrome mirrors VS
 # Code's Light Modern defaults (editor #ffffff over #f8f8f8 panels, #005fb8
 # accent), the code palette is VS Code Light+ (blue keywords, red strings,
