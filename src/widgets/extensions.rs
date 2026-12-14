@@ -998,7 +998,7 @@ mod tests {
             "sections sort BUILT-IN -> INSTALLED -> AVAILABLE -> FROM VS CODE"
         );
 
-        let (_buf, text) = render(&mut panel, &ViewCx::default(), 60, 30);
+        let (_buf, text) = render(&mut panel, &ViewCx::default(), 60, 46);
         for expected in [
             "BUILT-IN",
             "INSTALLED",
@@ -1063,11 +1063,12 @@ mod tests {
             "a removable row must paint a trash button"
         );
 
-        // Row mapping: two lines per item; section header above is inert.
+        // Each icon card spans three lines; section headers are inert.
         let y0 = panel.row_hits[0].0;
         assert_eq!(panel.row_at(y0), Some(0), "first line of row 0");
         assert_eq!(panel.row_at(y0 + 1), Some(0), "second line still row 0");
-        assert_eq!(panel.row_at(y0 + 2), Some(1), "next item");
+        assert_eq!(panel.row_at(y0 + 2), Some(0), "third line still row 0");
+        assert_eq!(panel.row_at(y0 + 3), Some(1), "next item");
         assert_eq!(
             panel.row_at(y0 - 1),
             None,
@@ -1144,80 +1145,37 @@ mod tests {
         assert!(panel.click_clear(c.x, c.y), "clear button hit-tests");
     }
 
-    /// Chrome, pill toggle switches (caps, lit/off tracks, two-half-circle
-    /// knob placement), and selection fill follow the active theme.
+    /// Chromium-style cards: icon tiles, regular readable descriptions and
+    /// small gear controls follow the theme rather than oversized switches.
     #[test]
-    fn renders_chrome_pill_switches_and_theme_palettes() {
+    fn renders_icon_cards_and_native_settings_controls() {
         let mut panel = ExtensionsPanel::new();
         panel.set_items(items());
         panel.select(0);
-
-        let black_cx = ViewCx {
-            theme: Theme::BLACK,
-            ..ViewCx::default()
-        };
-        let (buf, dump) = render(&mut panel, &black_cx, 44, 16);
-        for expected in [
-            "EXTENSIONS",
-            "Filter extensions",
-            "BUILT-IN",
-            "PDF Viewer",
-            "CSV Viewer",
-        ] {
+        let black_cx = ViewCx { theme: Theme::BLACK, ..ViewCx::default() };
+        let (buf, dump) = render(&mut panel, &black_cx, 44, 18);
+        for expected in ["EXTENSIONS", "Search extensions", "BUILT-IN",
+                         "PDF Viewer", "CSV Viewer", "Croft"] {
             assert!(dump.contains(expected), "missing {expected}:\n{dump}");
         }
-        assert!(
-            !dump.contains("Enabled"),
-            "no 'Enabled' word label:\n{dump}"
-        );
-        assert!(
-            !dump.contains("Disabled"),
-            "no 'Disabled' word label:\n{dump}"
-        );
-
-        let sw_x = panel.last_switch_left;
         let y0 = panel.row_hits[0].0;
         let y1 = panel.row_hits[1].0;
-        assert_eq!(
-            buf[(sw_x + 1, y0)].style().bg,
-            Some(rgb(crate::gradient::PRIMARY_BTN_BG)),
-            "enabled row pill track is the lit colour"
-        );
-        assert_eq!(
-            buf[(sw_x + 1, y1)].style().bg,
-            Some(SWITCH_OFF_TRACK),
-            "disabled row pill track is grey"
-        );
-        // Row 0 is enabled (knob at cells 2-3), row 1 is disabled (cells 1-2).
-        for (row, left) in [(0usize, 2u16), (1, 1)] {
-            let y = panel.row_hits[row].0;
-            let sym = |i: u16| buf[(sw_x + i, y)].symbol().chars().next();
-            assert_eq!(sym(left), Some(SWITCH_CAP_L), "row {row}: knob left half");
-            assert_eq!(
-                sym(left + 1),
-                Some(SWITCH_CAP_R),
-                "row {row}: knob right half"
-            );
-            assert_eq!(sym(0), Some(SWITCH_CAP_L), "row {row}: pill left cap");
-            assert_eq!(sym(4), Some(SWITCH_CAP_R), "row {row}: pill right cap");
-        }
-        assert_eq!(
-            buf[(2, y0)].style().bg,
-            Some(rgb(crate::gradient::POPUP_SEL_BG)),
-            "Black theme selection is the brand teal"
-        );
-
-        let dark_blue_cx = ViewCx {
-            theme: Theme::DARK_BLUE,
-            ..ViewCx::default()
-        };
-        let (buf, _) = render(&mut panel, &dark_blue_cx, 44, 16);
-        let y0 = panel.row_hits[0].0;
-        assert_eq!(
-            buf[(2, y0)].style().bg,
-            Some(Color::Rgb(0x09, 0x4d, 0x77)),
-            "Dark-Blue theme selection is the historical blue"
-        );
+        assert_eq!(buf[(2, y0 + 1)].symbol(), "\u{f1c1}",
+                   "PDF tile centers its genuine language glyph");
+        assert_eq!(buf[(2, y1 + 1)].symbol(), "\u{eefc}",
+                   "CSV tile has the same 3-cell width");
+        let gear_x = panel.last_switch_left + 2;
+        assert_eq!(buf[(gear_x, y0 + 1)].symbol(),
+                   crate::icons::ACTIVITY_SETTINGS.to_string());
+        assert_eq!(buf[(gear_x, y1 + 1)].symbol(),
+                   crate::icons::ACTIVITY_SETTINGS.to_string());
+        assert_eq!(buf[(10, y0)].style().bg,
+                   Some(rgb(crate::gradient::POPUP_SEL_BG)),
+                   "selected text follows Croft Black theme");
+        let dark_blue_cx = ViewCx { theme: Theme::DARK_BLUE, ..ViewCx::default() };
+        let (buf, _) = render(&mut panel, &dark_blue_cx, 44, 18);
+        assert_eq!(buf[(10, panel.row_hits[0].0)].style().bg,
+                   Some(Color::Rgb(0x09, 0x4d, 0x77)));
     }
 
     /// Croft Loch: the selected extension wears the side bar's one
@@ -1253,7 +1211,8 @@ mod tests {
         assert_ne!(buf[(0, y)].symbol(), ROW_BAR, "no bar without focus");
         let grey = crate::gradient::rgb_color(selected_row_fill(t, t.chrome, false));
         assert_eq!(buf[(10, y)].bg, grey, "the grey band without focus");
-        assert_eq!(buf[(10, y + 1)].bg, grey, "both of the row's lines");
+        assert_eq!(buf[(10, y + 1)].bg, grey, "description remains grey");
+        assert_eq!(buf[(10, y + 2)].bg, grey, "publisher row remains grey");
     }
 
     /// Filter input narrows rows case-insensitively across id/name/description,
