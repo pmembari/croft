@@ -794,7 +794,12 @@ impl ExtensionsPanel {
                 chip_for(&item.id).unwrap_or(('\u{25c6}', cx.theme.ui(ICON_CHIP_FALLBACK)));
             crate::widgets::chromium_ui::icon_tile(
                 buf,
-                Rect { x: area.x + 1, y, width: 3, height: ROW_H },
+                Rect {
+                    x: area.x.saturating_add(1),
+                    y,
+                    width: right.saturating_sub(area.x.saturating_add(1)).min(3),
+                    height: ROW_H,
+                },
                 chip,
                 chip_color,
                 cx.theme,
@@ -819,7 +824,9 @@ impl ExtensionsPanel {
                 let action_fg = if item.enabled { pal.accent } else { DESC_FG };
                 let settings_style = Style::default()
                     .fg(action_fg).bg(row_bg.unwrap_or(Color::Reset));
-                buf.set_string(sw_x + 2, y + 1, gear.to_string(), settings_style);
+                if sw_x.saturating_add(2) < right {
+                    buf.set_string(sw_x + 2, y + 1, gear.to_string(), settings_style);
+                }
             }
             // A FROM VS CODE row with nothing to install has no control: the
             // blurb is the whole answer.
