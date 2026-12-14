@@ -48,11 +48,11 @@ const REFRESH_GLYPH: char = '\u{eb37}';
 
 /// Each list item is two cells tall: mark + name + toggle on the first line,
 /// blurb on the second, like VS Code's two-line extension rows.
-const ROW_H: u16 = 2;
+const ROW_H: u16 = 3; // name, description, publisher / compatibility
 /// Cells reserved at the right edge for the toggle pill: 5 for the switch
 /// (2 caps + 3 track cells the knob rides on) plus a 1-cell margin. The click zone is everything
 /// from `last_switch_left` to the panel edge.
-const SWITCH_ZONE: u16 = 6;
+const SWITCH_ZONE: u16 = 6; // compact native controls
 /// Cells reserved just left of the switch for a row's uninstall (trash) button,
 /// drawn only on removable INSTALLED rows: the glyph plus a 1-cell gap. The
 /// click zone is `[last_uninstall_left, last_switch_left)`.
@@ -649,7 +649,7 @@ impl ExtensionsPanel {
                     x,
                     search_y,
                     text_right,
-                    "Filter extensions\u{2026}",
+                    "Search extensions\u{2026}",
                     Style::default().fg(DESC_FG).bg(pal.search_bg),
                 );
                 // Caret sits at the text start so the user sees where typing
@@ -776,15 +776,15 @@ impl ExtensionsPanel {
 
             let name_fg = if item.enabled { NAME_FG } else { DESC_FG };
             let mut name_style = Style::default().fg(name_fg).add_modifier(Modifier::BOLD);
-            let mut desc_style = Style::default().fg(DESC_FG).add_modifier(Modifier::ITALIC);
+            let mut desc_style = Style::default().fg(DESC_FG);
             if let Some(bg) = row_bg {
                 name_style = name_style.bg(bg);
                 desc_style = desc_style.bg(bg);
             }
 
-            // Line 1: coloured language/file mark + name, clipped before the
-            // toggle (or before the trash button on a removable row), then the
-            // right-aligned controls.
+            // Chromium-style card: a consistent 3x3 icon tile, name,
+            // readable description, and provenance. The native icon glyph is
+            // always present even without Kitty image support.
             let name_right = if item.removable {
                 uninstall_x.saturating_sub(1)
             } else {
@@ -792,19 +792,16 @@ impl ExtensionsPanel {
             };
             let (chip, chip_color) =
                 chip_for(&item.id).unwrap_or(('\u{25c6}', cx.theme.ui(ICON_CHIP_FALLBACK)));
-            let mut chip_style = Style::default().fg(chip_color);
-            if let Some(bg) = row_bg {
-                chip_style = chip_style.bg(bg);
-            }
-            let x = put_clipped(
+            crate::widgets::chromium_ui::icon_tile(
                 buf,
-                area.x + 1,
-                y,
-                name_right,
-                &format!("{chip} "),
-                chip_style,
+                Rect { x: area.x + 1, y, width: 3, height: ROW_H },
+                chip,
+                chip_color,
+                cx.theme,
+                row_bg.is_some(),
             );
-            put_clipped(buf, x, y, name_right, &item.name, name_style);
+            let text_x = area.x + 5;
+            put_clipped(buf, text_x, y, name_right, &item.name, name_style);
 
             // Installed rows get an enable/disable switch; AVAILABLE catalog
             // rows get a "+ Add" affordance in the same hit zone (toggling it
@@ -816,7 +813,13 @@ impl ExtensionsPanel {
                     .add_modifier(Modifier::BOLD);
                 put_clipped(buf, sw_x, y, right, "+Add", add_style);
             } else if !item.vscode {
-                draw_switch(buf, sw_x, y, item.enabled, row_bg, &pal);
+                // The compact gear mirrors VS Code's extension settings menu;
+                // Croft's current click handler continues to toggle the item.
+                let gear = crate::icons::ACTIVITY_SETTINGS;
+                let action_fg = if item.enabled { pal.accent } else { DESC_FG };
+                let settings_style = Style::default()
+                    .fg(action_fg).bg(row_bg.unwrap_or(Color::Reset));
+                buf.set_string(sw_x + 2, y + 1, gear.to_string(), settings_style);
             }
             // A FROM VS CODE row with nothing to install has no control: the
             // blurb is the whole answer.
@@ -833,16 +836,26 @@ impl ExtensionsPanel {
                 buf.set_string(uninstall_x, y, TRASH_GLYPH.to_string(), trash_style);
             }
 
-            // Line 2: the blurb.
-            let line2_y = y + 1;
+            // Description and identity align with the title. Do not invent
+            // Marketplace downloads, ratings or a verified publisher.
+            let detail_right = right.saturating_sub(1);
             put_clipped(
-                buf,
-                area.x + 3,
-                line2_y,
-                right,
-                &item.description,
-                desc_style,
+                buf, text_x, y + 1, detail_right,
+                &item.description, desc_style,
             );
+            let identity = if item.vscode {
+                "VS Code · compatibility checked"
+            } else if item.builtin {
+                "Croft · Built-in native"
+            } else if item.available {
+                "Croft · Available"
+            } else {
+                "Croft · Installed"
+            };
+            let identity_style = Style::default()
+                .fg(cx.theme.ui(Color::Rgb(0x9b, 0xb0, 0xbc)))
+                .bg(row_bg.unwrap_or(Color::Reset));
+            put_clipped(buf, text_x, y + 2, detail_right, identity, identity_style);
 
             self.row_hits.push((y, vis_idx));
             y += ROW_H;
