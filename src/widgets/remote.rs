@@ -481,22 +481,26 @@ fn render_empty_state(panel: &mut RemotePanel, cx: &ViewCx, buf: &mut Buffer, ar
     let btn_width = content_w.saturating_sub(2).min(28);
     let btn_x = content_x + (content_w.saturating_sub(btn_width)) / 2;
 
-    if y + 3 <= content_end_y {
-        panel.empty_primary_btn = render_filled_button(
-            buf,
-            btn_x,
-            y,
-            btn_width,
-            "+  Add New Host",
-            cx.theme.ui(PRIMARY_BG),
+    // Chromium-like compact actions: an icon slot and a single rounded row,
+    // leaving room for longer SSH host names in a narrow terminal sidebar.
+    if y < content_end_y && btn_width >= 8 {
+        let rect = Rect { x: btn_x, y, width: btn_width, height: 1 };
+        panel.empty_primary_btn = crate::widgets::chromium_ui::action(
+            buf, rect, ADD_GLYPH, "Add New Host", cx.theme,
+            crate::widgets::chromium_ui::ActionTone::Primary,
+            crate::widgets::hover::contains(rect, cx.pointer), false,
         );
-        y += 4;
+        y += 2;
     }
 
-    if y + 3 <= content_end_y {
-        panel.empty_secondary_btn =
-            render_outlined_button(buf, btn_x, y, btn_width, "Open SSH Config", cx.theme);
-        y += 4;
+    if y < content_end_y && btn_width >= 8 {
+        let rect = Rect { x: btn_x, y, width: btn_width, height: 1 };
+        panel.empty_secondary_btn = crate::widgets::chromium_ui::action(
+            buf, rect, crate::icons::DEFAULT_FILE.glyph, "Open SSH Config", cx.theme,
+            crate::widgets::chromium_ui::ActionTone::Secondary,
+            crate::widgets::hover::contains(rect, cx.pointer), false,
+        );
+        y += 2;
     }
 
     if y < content_end_y {
@@ -557,85 +561,6 @@ fn wrap_body(max_width: usize) -> Vec<String> {
         out.push(current);
     }
     out
-}
-
-fn render_filled_button(
-    buf: &mut Buffer,
-    x: u16,
-    y: u16,
-    width: u16,
-    label: &str,
-    fill: Color,
-) -> Rect {
-    let fill_style = Style::default().bg(fill);
-    let label_style = Style::default()
-        .fg(Color::White)
-        .bg(fill)
-        .add_modifier(Modifier::BOLD);
-    for dx in 0..width {
-        for dy in 0..3 {
-            let cell = &mut buf[(x + dx, y + dy)];
-            cell.set_char(' ');
-            cell.set_style(fill_style);
-        }
-    }
-    let right = x + width.saturating_sub(1);
-    buf[(x, y)].set_char('╭');
-    buf[(right, y)].set_char('╮');
-    buf[(x, y + 2)].set_char('╰');
-    buf[(right, y + 2)].set_char('╯');
-    let lbl_w = label.chars().count() as u16;
-    let lbl_x = x + (width.saturating_sub(lbl_w)) / 2;
-    buf.set_string(lbl_x, y + 1, label, label_style);
-    Rect {
-        x,
-        y,
-        width,
-        height: 3,
-    }
-}
-
-fn render_outlined_button(
-    buf: &mut Buffer,
-    x: u16,
-    y: u16,
-    width: u16,
-    label: &str,
-    theme: crate::theme::Theme,
-) -> Rect {
-    for dx in 0..width {
-        for dy in 0..3 {
-            let cell = &mut buf[(x + dx, y + dy)];
-            cell.set_char(' ');
-            cell.set_style(Style::default());
-        }
-    }
-    let right = x + width.saturating_sub(1);
-    let border_style = Style::default().fg(theme.ui(CARD_BORDER));
-    buf[(x, y)].set_char('╭').set_style(border_style);
-    for dx in 1..width.saturating_sub(1) {
-        buf[(x + dx, y)].set_char('─').set_style(border_style);
-    }
-    buf[(right, y)].set_char('╮').set_style(border_style);
-    buf[(x, y + 1)].set_char('│').set_style(border_style);
-    buf[(right, y + 1)].set_char('│').set_style(border_style);
-    buf[(x, y + 2)].set_char('╰').set_style(border_style);
-    for dx in 1..width.saturating_sub(1) {
-        buf[(x + dx, y + 2)].set_char('─').set_style(border_style);
-    }
-    buf[(right, y + 2)].set_char('╯').set_style(border_style);
-    let label_style = Style::default()
-        .fg(theme.ui(CARD_BORDER))
-        .add_modifier(Modifier::BOLD);
-    let lbl_w = label.chars().count() as u16;
-    let lbl_x = x + (width.saturating_sub(lbl_w)) / 2;
-    buf.set_string(lbl_x, y + 1, label, label_style);
-    Rect {
-        x,
-        y,
-        width,
-        height: 3,
-    }
 }
 
 impl RemotePanel {
@@ -1064,9 +989,9 @@ mod tests {
         assert!(empty.header_add_btn.width > 0);
         assert!(empty.header_refresh_btn.width > 0);
         assert!(empty.empty_primary_btn.width > 0);
-        assert_eq!(empty.empty_primary_btn.height, 3);
+        assert_eq!(empty.empty_primary_btn.height, 1);
         assert!(empty.empty_secondary_btn.width > 0);
-        assert_eq!(empty.empty_secondary_btn.height, 3);
+        assert_eq!(empty.empty_secondary_btn.height, 1);
         assert!(empty.empty_learn_link.width > 0);
         assert!(empty.last_image_cell.is_some());
 
