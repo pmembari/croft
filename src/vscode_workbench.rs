@@ -112,8 +112,14 @@ mod tests {
     #[test]
     fn missing_workspace_is_rejected_before_launch() {
         let missing = Path::new("/croft_missing_workspace_unlikely_986719");
-        let err = run(Some(missing), Some(Path::new("/bin/true")), false, false, None)
-            .expect_err("missing workspace must not launch");
+        let err = run(
+            Some(missing),
+            Some(Path::new("/bin/true")),
+            false,
+            false,
+            None,
+        )
+        .expect_err("missing workspace must not launch");
         assert!(err.to_string().contains("workspace does not exist"));
     }
 
@@ -141,7 +147,13 @@ mod tests {
         let args = std::fs::read_to_string(&output).unwrap();
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
-            vec!["--wait", "--new-window", "--extensions-dir", root.to_str().unwrap(), root.to_str().unwrap()]
+            vec![
+                "--wait",
+                "--new-window",
+                "--extensions-dir",
+                root.to_str().unwrap(),
+                root.to_str().unwrap()
+            ]
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

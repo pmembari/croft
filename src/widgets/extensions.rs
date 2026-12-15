@@ -16,6 +16,8 @@
 use crate::widgets::surface::put_clipped;
 use crate::widgets::view_cx::ViewCx;
 use std::collections::BTreeSet;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use ratatui::{
     buffer::Buffer,
@@ -49,6 +51,164 @@ const REFRESH_GLYPH: char = '\u{eb37}';
 /// Each list item is two cells tall: mark + name + toggle on the first line,
 /// blurb on the second, like VS Code's two-line extension rows.
 const ROW_H: u16 = 2;
+
+/// A stable, opt-in information panel below the list on tall terminals. The
+/// list continues to use the exact same row geometry and click targets.
+const DETAILS_H: u16 = 7;
+const DETAILS_MIN_H: u16 = 36;
+const DETAILS_MIN_W: u16 = 28;
+
+/// Return the available layout for the details card; short or narrow sidebars
+/// keep their complete height for the existing extension list.
+fn details_rect(area: Rect) -> Option<Rect> {
+    (area.height >= DETAILS_MIN_H && area.width >= DETAILS_MIN_W).then(|| Rect {
+        x: area.x,
+        y: area.bottom().saturating_sub(DETAILS_H),
+        width: area.width,
+        height: DETAILS_H,
+    })
+}
+
+/// Clip by terminal cell width, not bytes or Rust chars, and make truncated
+/// names explicit. Grapheme iteration keeps emoji/combining marks intact.
+fn abbreviated_name(name: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(name) <= width {
+        return name.to_string();
+    }
+    let mut out = String::new();
+    let mut cells = 0;
+    for grapheme in name.graphemes(true) {
+        let w = UnicodeWidthStr::width(grapheme);
+        if cells + w + 1 > width {
+            break;
+        }
+        out.push_str(grapheme);
+        cells += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Bounded text layout for a short extension description in the fixed-size
+/// details area. The renderer never expands the sidebar or changes row hits.
+fn detail_lines(description: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if width == 0 || max_lines == 0 {
+        return lines;
+    }
+    let mut line = String::new();
+    for word in description.split_whitespace() {
+        let need = UnicodeWidthStr::width(word);
+        let used = UnicodeWidthStr::width(line.as_str());
+        if !line.is_empty() && used + 1 + need > width {
+            lines.push(line);
+            line = String::new();
+            if lines.len() == max_lines {
+                if let Some(last) = lines.last_mut() {
+                    *last = abbreviated_name(last, width.saturating_sub(1));
+                    last.push('…');
+                }
+                return lines;
+            }
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() && lines.len() < max_lines {
+        lines.push(abbreviated_name(&line, width));
+    }
+    lines
+}
+
+/// Render full extension identity and description in a fixed footer without
+/// altering any editor or extension execution paths.
+fn draw_details(buf: &mut Buffer, area: Rect, item: &ExtensionItem, theme: Theme, pal: &Palette) {
+    let bg = pal.search_bg;
+    buf.set_style(area, Style::default().bg(bg));
+    let right = area.right().saturating_sub(2);
+    let left = area.x + 2;
+    let header = if item.vscode {
+        "VS CODE MAPPING"
+    } else if item.available {
+        "AVAILABLE EXTENSION"
+    } else if item.builtin {
+        "BUILT-IN EXTENSION"
+    } else {
+        "INSTALLED EXTENSION"
+    };
+    put_clipped(
+        buf,
+        left,
+        area.y,
+        right,
+        header,
+        Style::default()
+            .fg(theme.ui(SECTION_HEADER))
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
+    );
+    let status = if item.available {
+        "ADD"
+    } else if item.vscode {
+        "INFO"
+    } else if item.enabled {
+        "ON"
+    } else {
+        "OFF"
+    };
+    let status_x = right.saturating_sub(status.len() as u16);
+    put_clipped(
+        buf,
+        status_x,
+        area.y,
+        right,
+        status,
+        Style::default().fg(pal.accent).bg(bg).add_modifier(Modifier::BOLD),
+    );
+    put_clipped(
+        buf,
+        left,
+        area.y + 1,
+        right,
+        &abbreviated_name(&item.name, usize::from(right.saturating_sub(left))),
+        Style::default().fg(NAME_FG).bg(bg).add_modifier(Modifier::BOLD),
+    );
+    put_clipped(
+        buf,
+        left,
+        area.y + 2,
+        right,
+        &abbreviated_name(&item.id, usize::from(right.saturating_sub(left))),
+        Style::default().fg(DESC_FG).bg(bg),
+    );
+    for (i, line) in detail_lines(
+        &item.description,
+        usize::from(right.saturating_sub(left)),
+        3,
+    )
+    .iter()
+    .enumerate()
+    {
+        put_clipped(
+            buf,
+            left,
+            area.y + 3 + i as u16,
+            right,
+            line,
+            Style::default().fg(theme.ui(SECTION_HEADER)).bg(bg),
+        );
+    }
+    let stripe = Style::default().fg(pal.accent).bg(bg);
+    for y in area.y..area.bottom() {
+        buf.set_string(area.x, y, "▎", stripe);
+    }
+}
+
 /// Cells reserved at the right edge for the toggle pill: 5 for the switch
 /// (2 caps + 3 track cells the knob rides on) plus a 1-cell margin. The click zone is everything
 /// from `last_switch_left` to the panel edge.
@@ -594,6 +754,23 @@ impl ExtensionsPanel {
         let pal = Palette::for_theme(cx.theme);
 
         // Header caption.
+        let visible_total = self.visible_len();
+        let count = if visible_total == self.items.len() {
+            format!("{} total", self.items.len())
+        } else {
+            format!("{}/{} shown", visible_total, self.items.len())
+        };
+        let count_w = UnicodeWidthStr::width(count.as_str()) as u16;
+        if area.width > count_w + 14 {
+            put_clipped(
+                buf,
+                right.saturating_sub(count_w + 1),
+                area.y,
+                right,
+                &count,
+                Style::default().fg(DESC_FG),
+            );
+        }
         put_clipped(
             buf,
             area.x + 1,
@@ -697,9 +874,14 @@ impl ExtensionsPanel {
             }
         }
 
-        // Content begins below the search box, leaving a blank gutter row.
+        // Content begins below the search box. On tall sidebars a fixed
+        // details card keeps full names readable when list rows are clipped.
+        let details = details_rect(area);
+        let content_bottom = details
+            .map(|r| r.y.saturating_sub(1))
+            .unwrap_or(bottom);
         let mut y = area.y + 3;
-        if y >= bottom {
+        if y >= content_bottom {
             return;
         }
         let sw_x = right.saturating_sub(SWITCH_ZONE);
@@ -719,7 +901,7 @@ impl ExtensionsPanel {
             // Section header whenever the group changes (or on the first shown
             // row). One row tall, dim small-caps, like VS Code's BUILT-IN list.
             if prev_group != Some(item.group_rank()) {
-                if y + 1 >= bottom {
+                if y + 1 >= content_bottom {
                     break;
                 }
                 let label = match item.group_rank() {
@@ -739,7 +921,7 @@ impl ExtensionsPanel {
                 prev_group = Some(item.group_rank());
                 y += 1;
             }
-            if y + ROW_H > bottom {
+            if y + ROW_H > content_bottom {
                 break;
             }
 
@@ -804,7 +986,14 @@ impl ExtensionsPanel {
                 &format!("{chip} "),
                 chip_style,
             );
-            put_clipped(buf, x, y, name_right, &item.name, name_style);
+            put_clipped(
+                buf,
+                x,
+                y,
+                name_right,
+                &abbreviated_name(&item.name, usize::from(name_right.saturating_sub(x))),
+                name_style,
+            );
 
             // Installed rows get an enable/disable switch; AVAILABLE catalog
             // rows get a "+ Add" affordance in the same hit zone (toggling it
@@ -846,6 +1035,20 @@ impl ExtensionsPanel {
 
             self.row_hits.push((y, vis_idx));
             y += ROW_H;
+        }
+
+        if let Some(details) = details {
+            // Hovering a row previews it, while keyboard selection is the
+            // fallback. The footer itself has no clickable actions.
+            let hover_item = cx.pointer.and_then(|(x, y)| {
+                (x >= area.x && x < right)
+                    .then(|| self.row_at(y))
+                    .flatten()
+                    .and_then(|index| self.item_at(index))
+            });
+            if let Some(item) = hover_item.or_else(|| self.selected_item()) {
+                draw_details(buf, details, item, cx.theme, &pal);
+            }
         }
     }
 }
@@ -1292,6 +1495,70 @@ mod tests {
 
     /// Keyboard navigation clamps at both ends and `set_items` preserves the
     /// selected id across list rebuilds.
+    #[test]
+    fn long_extension_names_show_ellipsis_without_overwriting_controls() {
+        let mut panel = ExtensionsPanel::new();
+        panel.set_items(vec![ExtensionItem {
+            id: "long".into(),
+            name: "Very Long Extension Name That Must Be Truncated".into(),
+            description: "A lengthy description".into(),
+            builtin: true,
+            enabled: true,
+            available: false,
+            removable: false,
+            vscode: false,
+            install: None,
+        }]);
+        let (buf, text) = render(&mut panel, &ViewCx::default(), 28, 16);
+        let y = panel.row_hits[0].0;
+        assert!(text.contains('…'), "truncated name must show ellipsis");
+        assert_eq!(
+            buf[(panel.last_switch_left + 4, y)]
+                .symbol()
+                .chars()
+                .next(),
+            Some(SWITCH_CAP_R),
+            "the switch cap must remain visible beside a long name"
+        );
+    }
+
+    #[test]
+    fn tall_sidebars_show_hovered_and_selected_extension_details() {
+        let mut panel = ExtensionsPanel::new();
+        panel.set_items(items());
+        let mut cx = ViewCx::default();
+        let (_, text) = render(&mut panel, &cx, 44, 40);
+        assert!(text.contains("BUILT-IN EXTENSION"), "details header");
+        assert!(text.contains("Render PDF files inline"), "selected details");
+        let footer = details_rect(Rect::new(0, 0, 44, 40)).unwrap();
+        for y in footer.y..footer.bottom() {
+            assert_eq!(panel.row_at(y), None, "footer never acts as a list row");
+        }
+        panel.select(2);
+        let (_, text) = render(&mut panel, &cx, 44, 40);
+        assert!(text.contains("Modal editing"), "selection updates details");
+        cx.pointer = Some((5, panel.row_hits[1].0));
+        let (_, text) = render(&mut panel, &cx, 44, 40);
+        let footer_text = text
+            .lines()
+            .skip(usize::from(footer.y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(footer_text.contains("CSV Viewer"), "hover previews a row");
+        assert!(footer_text.contains("Tabular view"), "hovered description");
+    }
+
+    #[test]
+    fn short_sidebars_do_not_lose_list_space_to_details() {
+        let mut panel = ExtensionsPanel::new();
+        panel.set_items(items());
+        let (_, text) = render(&mut panel, &ViewCx::default(), 44, 16);
+        assert!(!text.contains("BUILT-IN EXTENSION"));
+        assert!(text.contains("PDF Viewer"));
+        assert!(text.contains("CSV Viewer"));
+        assert!(text.contains("Vim"));
+    }
+
     #[test]
     fn selection_navigation_clamps_and_survives_rebuild() {
         let mut panel = ExtensionsPanel::new();
