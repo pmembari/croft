@@ -168,7 +168,10 @@ fn draw_details(buf: &mut Buffer, area: Rect, item: &ExtensionItem, theme: Theme
         area.y,
         right,
         status,
-        Style::default().fg(pal.accent).bg(bg).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(pal.accent)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
     );
     put_clipped(
         buf,
@@ -176,7 +179,10 @@ fn draw_details(buf: &mut Buffer, area: Rect, item: &ExtensionItem, theme: Theme
         area.y + 1,
         right,
         &abbreviated_name(&item.name, usize::from(right.saturating_sub(left))),
-        Style::default().fg(NAME_FG).bg(bg).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(NAME_FG)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
     );
     put_clipped(
         buf,
@@ -877,9 +883,7 @@ impl ExtensionsPanel {
         // Content begins below the search box. On tall sidebars a fixed
         // details card keeps full names readable when list rows are clipped.
         let details = details_rect(area);
-        let content_bottom = details
-            .map(|r| r.y.saturating_sub(1))
-            .unwrap_or(bottom);
+        let content_bottom = details.map(|r| r.y.saturating_sub(1)).unwrap_or(bottom);
         let mut y = area.y + 3;
         if y >= content_bottom {
             return;
@@ -1513,10 +1517,7 @@ mod tests {
         let y = panel.row_hits[0].0;
         assert!(text.contains('…'), "truncated name must show ellipsis");
         assert_eq!(
-            buf[(panel.last_switch_left + 4, y)]
-                .symbol()
-                .chars()
-                .next(),
+            buf[(panel.last_switch_left + 4, y)].symbol().chars().next(),
             Some(SWITCH_CAP_R),
             "the switch cap must remain visible beside a long name"
         );
