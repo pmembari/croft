@@ -6,6 +6,8 @@ local filesystem and shell directly.
 from __future__ import annotations
 
 import asyncio
+import shlex
+import sys
 from pathlib import Path
 
 from textual import on
@@ -25,6 +27,8 @@ from textual.widgets import (
     TextArea,
 )
 
+from .aoi import AOIError, inspect_path, intersecting_geojson_paths
+from .navigation import find_next, parse_goto_line, quick_file_matches
 from .extensions import Extension, read_extensions
 from .terminal import TerminalPane
 from .workspace import SearchHit, Workspace, WorkspaceError
@@ -69,6 +73,13 @@ DataTable > .datatable--cursor { background: #244b4b; color: #f1f5f9; }
 #git-message { height: 3; }
 #query-input, #new-path, #extension-filter { height: 3; }
 #extensions-note { height: 3; color: #a0aab8; }
+#quick-command { display: none; height: 3; border: round #5eead4; dock: top; }
+#quick-results { display: none; height: 11; border: round #334155; dock: top; }
+#aoi-summary { height: 8; color: #e5e7eb; padding: 1 1; background: #171d25; }
+#aoi-results { height: 1fr; }
+#aoi-path { height: 3; }
+#debug-note { height: auto; padding: 1 1; color: #a0aab8; }
+#debug-args { height: 3; }
 """
 
 
@@ -80,6 +91,12 @@ class CroftApp(App):
         Binding("ctrl+s", "save", "Save", priority=True),
         Binding("ctrl+n", "focus_new", "New file"),
         Binding("ctrl+j", "toggle_terminal", "Terminal"),
+        Binding("ctrl+p", "quick_open", "Quick Open", priority=True),
+        Binding("ctrl+g", "goto_line", "Go to Line", priority=True),
+        Binding("ctrl+f", "find_editor", "Find", priority=True),
+        Binding("ctrl+h", "replace_editor", "Replace", priority=True),
+        Binding("ctrl+w", "close_tab", "Close Editor", priority=True),
+        Binding("escape", "dismiss_quick", "Dismiss", show=False),
         Binding("ctrl+shift+f", "show_search", "Search"),
         Binding("ctrl+shift+g", "show_git", "Git"),
         Binding("ctrl+b", "toggle_sidebar", "Sidebar"),
@@ -98,6 +115,9 @@ class CroftApp(App):
         self.search_hits: list[SearchHit] = []
         self.extension_by_id: dict[str, Extension] = {}
         self.show_terminal = True
+        self.quick_mode = ""
+        self.quick_paths: list[Path] = []
+        self.aoi_bounds = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -108,6 +128,7 @@ class CroftApp(App):
                 yield Button("⑂", id="nav-git", tooltip="Source Control")
                 yield Button("▶", id="nav-debug", tooltip="Run and Debug")
                 yield Button("▦", id="nav-extensions", tooltip="Extensions")
+                yield Button("⌗", id="nav-aoi", tooltip="AOI / GeoJSON")
             with Vertical(id="sidebar"):
                 yield Static("EXPLORER", id="sidebar-title")
                 with Vertical(id="pane-explorer", classes="side-pane active"):
@@ -133,9 +154,12 @@ class CroftApp(App):
                     yield RichLog(id="git-log", wrap=True, markup=False)
                 with Vertical(id="pane-debug", classes="side-pane"):
                     yield Static(
-                        "Debug adapters are not yet ported to Python.\n"
-                        "Use the local terminal to run your program."
+                        "Run the active Python, Bash or JavaScript file in the local PTY.\n"
+                        "DAP debugging and breakpoints are not yet implemented.",
+                        id="debug-note",
                     )
+                    yield Input(placeholder="Optional command arguments", id="debug-args")
+                    yield Button("Run active file", id="run-file", variant="primary")
                 with Vertical(id="pane-extensions", classes="side-pane"):
                     yield Static(
                         "Bundled extension registry (execution host not yet ported)",
@@ -143,7 +167,22 @@ class CroftApp(App):
                     )
                     yield Input(placeholder="Filter extensions", id="extension-filter")
                     yield DataTable(id="extensions-table", cursor_type="row")
+                with Vertical(id="pane-aoi", classes="side-pane"):
+                    yield Static(
+                        "Local GeoJSON AOI · WGS84 bounds and candidate footprint search",
+                        id="aoi-intro",
+                    )
+                    yield Input(
+                        placeholder="AOI relative path, e.g. examples/aoi.geojson",
+                        id="aoi-path",
+                    )
+                    yield Button("Inspect AOI", id="inspect-aoi", variant="primary")
+                    yield Static("Select a GeoJSON Polygon or MultiPolygon.", id="aoi-summary")
+                    yield Button("Find overlapping GeoJSON", id="aoi-scan")
+                    yield DataTable(id="aoi-results", cursor_type="row")
             with Vertical(id="center"):
+                yield Input(placeholder="Quick Open", id="quick-command")
+                yield DataTable(id="quick-results", cursor_type="row")
                 with Horizontal(id="file-tabs"):
                     yield Label("Start", id="tabs-placeholder")
                 yield Static(
@@ -166,6 +205,8 @@ class CroftApp(App):
         self.query_one("#nav-explorer", Button).add_class("selected")
         self.query_one("#search-results", DataTable).add_columns("File", "Line", "Text")
         self.query_one("#extensions-table", DataTable).add_columns("Extension", "Type")
+        self.query_one("#quick-results", DataTable).add_column("File")
+        self.query_one("#aoi-results", DataTable).add_column("GeoJSON candidate (bbox)")
         self._refresh_extensions()
         self.run_worker(self._refresh_git(), group="git-status", exclusive=True)
 
@@ -173,18 +214,21 @@ class CroftApp(App):
         self.query_one("#statusbar", Static).update(message)
 
     def show_section(self, section: str) -> None:
-        for name in ("explorer", "search", "git", "debug", "extensions"):
+        for name in ("explorer", "search", "git", "debug", "extensions", "aoi"):
             self.query_one(f"#pane-{name}").set_class(name == section, "active")
             self.query_one(f"#nav-{name}", Button).set_class(name == section, "selected")
         self.active_section = section
         self.query_one("#sidebar-title", Static).update(
             {"explorer": "EXPLORER", "search": "SEARCH", "git": "SOURCE CONTROL",
-             "debug": "RUN AND DEBUG", "extensions": "EXTENSIONS"}[section]
+             "debug": "RUN AND DEBUG", "extensions": "EXTENSIONS",
+             "aoi": "AREA OF INTEREST"}[section]
         )
         if section == "git":
             self.run_worker(self._refresh_git(), group="git-status", exclusive=True)
         if section == "search":
             self.query_one("#query-input", Input).focus()
+        elif section == "aoi":
+            self.query_one("#aoi-path", Input).focus()
 
     def action_show_search(self) -> None:
         self.show_section("search")
@@ -203,6 +247,234 @@ class CroftApp(App):
     def action_focus_new(self) -> None:
         self.show_section("explorer")
         self.query_one("#new-path", Input).focus()
+
+
+    # VS Code-inspired quick access, Go to Line, editor Find/Replace, and
+    # multi-editor tab lifecycle. All actions keep the existing TextArea
+    # buffer as the single source of unsaved edits.
+    def _open_quick(self, mode: str, placeholder: str) -> None:
+        self.quick_mode = mode
+        control = self.query_one("#quick-command", Input)
+        control.display = True
+        control.placeholder = placeholder
+        control.value = ""
+        self.query_one("#quick-results", DataTable).display = mode == "open"
+        control.focus()
+        if mode == "open":
+            self.run_worker(
+                self._refresh_quick_files(""), group="quick-files", exclusive=True
+            )
+
+    def action_quick_open(self) -> None:
+        self._open_quick("open", "Quick Open · file name or relative path")
+
+    def action_goto_line(self) -> None:
+        if self.current is not None:
+            self._open_quick("goto", "Go to Line · 42 or 42:5")
+
+    def action_find_editor(self) -> None:
+        if self.current is not None:
+            self._open_quick("find", "Find in active file")
+
+    def action_replace_editor(self) -> None:
+        if self.current is not None:
+            self._open_quick("replace", "Replace next · FIND => REPLACEMENT")
+
+    def action_dismiss_quick(self) -> None:
+        if not self.quick_mode:
+            return
+        self.quick_mode = ""
+        self.query_one("#quick-command", Input).display = False
+        self.query_one("#quick-results", DataTable).display = False
+        if self.current:
+            self.query_one("#editor", TextArea).focus()
+
+    def _editor_line(self, line: int, column: int = 1) -> None:
+        editor = self.query_one("#editor", TextArea)
+        lines = editor.text.split("\n")
+        row = min(max(0, line - 1), len(lines) - 1)
+        col = min(max(0, column - 1), len(lines[row]))
+        editor.move_cursor((row, col), center=True)
+        editor.focus()
+        self._status(f"{self.current.name if self.current else 'Editor'} · Ln {row + 1}, Col {col + 1}")
+
+    async def _refresh_quick_files(self, query: str) -> None:
+        matches = await asyncio.to_thread(quick_file_matches, self.workspace.root, query)
+        # Discard stale async results if the user has switched input modes.
+        if self.quick_mode != "open" or query != self.query_one("#quick-command", Input).value:
+            return
+        self.quick_paths = matches
+        table = self.query_one("#quick-results", DataTable)
+        table.clear()
+        for index, path in enumerate(matches):
+            table.add_row(self.workspace.relative(path), key=str(index))
+
+    @on(Input.Changed, "#quick-command")
+    def quick_changed(self, event: Input.Changed) -> None:
+        if self.quick_mode == "open":
+            self.run_worker(
+                self._refresh_quick_files(event.value),
+                group="quick-files",
+                exclusive=True,
+            )
+
+    @on(Input.Submitted, "#quick-command")
+    async def quick_submitted(self, event: Input.Submitted) -> None:
+        mode = self.quick_mode
+        value = event.value.strip()
+        if not value:
+            self.action_dismiss_quick()
+            return
+        if mode == "open":
+            matches = await asyncio.to_thread(quick_file_matches, self.workspace.root, value)
+            if matches:
+                self.action_dismiss_quick()
+                await self.open_path(matches[0])
+            else:
+                self.notify("No matching workspace file", severity="warning")
+            return
+        if mode == "goto":
+            try:
+                line, column = parse_goto_line(value)
+            except ValueError as exc:
+                self.notify(str(exc), severity="error")
+                return
+            self.action_dismiss_quick()
+            self._editor_line(line, column)
+            return
+        if self.current is None:
+            self.action_dismiss_quick()
+            return
+        editor = self.query_one("#editor", TextArea)
+        if mode == "replace":
+            if "=>" not in value:
+                self.notify("Use FIND => REPLACEMENT", severity="warning")
+                return
+            term, replacement = value.split("=>", 1)
+            term, replacement = term.strip(), replacement.lstrip()
+        else:
+            term, replacement = value, ""
+        row, column = editor.cursor_location
+        match = find_next(editor.text, term, row, column)
+        if match is None:
+            self.notify(f"No match for {term!r}", severity="warning")
+            return
+        if mode == "replace":
+            editor.replace(replacement, (match.row, match.start), (match.row, match.end))
+            self._status(f"Replaced next occurrence of {term!r}")
+        else:
+            from textual.widgets.text_area import Selection
+            editor.selection = Selection(
+                start=(match.row, match.start),
+                end=(match.row, match.end),
+            )
+            self._status(f"Found {term!r} at line {match.row + 1}")
+        self.action_dismiss_quick()
+
+    @on(DataTable.RowSelected, "#quick-results")
+    async def quick_selected(self, event: DataTable.RowSelected) -> None:
+        try:
+            path = self.quick_paths[int(event.row_key.value)]
+        except (ValueError, IndexError, TypeError):
+            return
+        self.action_dismiss_quick()
+        await self.open_path(path)
+
+    async def action_close_tab(self) -> None:
+        if self.current is None:
+            return
+        editor = self.query_one("#editor", TextArea)
+        self.buffers[self.current] = editor.text
+        if self.buffers[self.current] != self.saved.get(self.current):
+            self.notify("Save changes before closing the editor (Ctrl+S)", severity="warning")
+            return
+        closed = self.current
+        self.buffers.pop(closed, None)
+        self.saved.pop(closed, None)
+        self.current = None
+        if self.buffers:
+            await self.open_path(list(self.buffers)[-1])
+        else:
+            editor.display = False
+            self.query_one("#welcome").display = True
+            await self._update_tabs()
+
+    async def _inspect_aoi(self) -> None:
+        text = self.query_one("#aoi-path", Input).value.strip()
+        if not text:
+            self.notify("Enter a relative path to a GeoJSON polygon", severity="warning")
+            return
+        try:
+            path = self.workspace.resolve(text)
+            summary = await asyncio.to_thread(inspect_path, path)
+        except (AOIError, WorkspaceError, OSError) as exc:
+            self.notify(str(exc), severity="error")
+            return
+        self.aoi_bounds = summary.bounds
+        bbox = summary.bounds
+        lon, lat = bbox.center
+        self.query_one("#aoi-summary", Static).update(
+            f"Features: {summary.feature_count}  ·  Vertices: {summary.vertex_count}\n"
+            f"WGS84 bbox: {bbox.west:.6f}, {bbox.south:.6f}, "
+            f"{bbox.east:.6f}, {bbox.north:.6f}\n"
+            f"Center (lon, lat): {lon:.6f}, {lat:.6f}\n"
+            "BBox prefilter only; holes and antimeridian are not modeled."
+        )
+        self._status(f"AOI inspected: {self.workspace.relative(path)}")
+
+    async def _scan_aoi(self) -> None:
+        if self.aoi_bounds is None:
+            self.notify("Inspect an AOI first", severity="warning")
+            return
+        matches = await asyncio.to_thread(
+            intersecting_geojson_paths, self.workspace.root, self.aoi_bounds
+        )
+        table = self.query_one("#aoi-results", DataTable)
+        table.clear()
+        for i, path in enumerate(matches):
+            table.add_row(self.workspace.relative(path), key=str(i))
+        self._aoi_matches = matches
+        self._status(f"{len(matches)} local GeoJSON bbox candidates")
+
+    @on(DataTable.RowSelected, "#aoi-results")
+    async def aoi_result_selected(self, event: DataTable.RowSelected) -> None:
+        try:
+            path = self._aoi_matches[int(event.row_key.value)]
+        except (AttributeError, ValueError, IndexError, TypeError):
+            return
+        await self.open_path(path)
+
+    @on(Input.Submitted, "#aoi-path")
+    async def aoi_path_submitted(self, _event: Input.Submitted) -> None:
+        await self._inspect_aoi()
+
+    def _run_active_file(self) -> None:
+        if self.current is None:
+            self.notify("Open a file in the editor first", severity="warning")
+            return
+        if self.buffers.get(self.current) != self.saved.get(self.current):
+            self.notify("Save the file first (Ctrl+S)", severity="warning")
+            return
+        extension = self.current.suffix.casefold()
+        if extension == ".py":
+            command = [sys.executable, "-u", str(self.current)]
+        elif extension == ".sh":
+            command = ["sh", str(self.current)]
+        elif extension in {".js", ".mjs", ".cjs"}:
+            command = ["node", str(self.current)]
+        else:
+            self.notify("Run supports .py, .sh and .js files", severity="warning")
+            return
+        raw_args = self.query_one("#debug-args", Input).value
+        try:
+            command.extend(shlex.split(raw_args))
+        except ValueError as exc:
+            self.notify(f"Invalid arguments: {exc}", severity="error")
+            return
+        self.show_terminal = True
+        self.query_one("#bottom").display = True
+        self.query_one("#shell", TerminalPane).send(shlex.join(command) + "\n")
+        self._status(f"Running {self.current.name} in local terminal")
 
     def action_save(self) -> None:
         if self.current is None:
@@ -270,6 +542,9 @@ class CroftApp(App):
     async def _update_tabs(self) -> None:
         tabs = self.query_one("#file-tabs", Horizontal)
         await tabs.remove_children()
+        if not self.buffers:
+            await tabs.mount(Label("Start", id="tabs-placeholder"))
+            return
         for index, path in enumerate(self.buffers):
             dirty = self.buffers[path] != self.saved.get(path)
             label = path.name + (" ●" if dirty else "")
@@ -352,6 +627,7 @@ class CroftApp(App):
         except (ValueError, IndexError, TypeError):
             return
         await self.open_path(hit.path)
+        self._editor_line(hit.line)
 
     @on(DataTable.RowSelected, "#extensions-table")
     def extension_selected(self, event: DataTable.RowSelected) -> None:
@@ -407,6 +683,12 @@ class CroftApp(App):
             await self._git_action("diff")
         elif identifier == "git-staged":
             await self._git_action("staged")
+        elif identifier == "inspect-aoi":
+            await self._inspect_aoi()
+        elif identifier == "aoi-scan":
+            await self._scan_aoi()
+        elif identifier == "run-file":
+            self._run_active_file()
 
     @on(Input.Submitted, "#query-input")
     async def query_submitted(self, _event: Input.Submitted) -> None:

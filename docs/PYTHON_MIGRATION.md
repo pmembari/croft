@@ -52,14 +52,21 @@ workspace. Without it, the container filesystem is isolated.
 | Local file explorer | Implemented with Textual DirectoryTree |
 | UTF-8 editor | Implemented with TextArea.code_editor, line numbers, syntax highlighting for bundled supported languages, save and file tabs |
 | File creation | Implemented (relative to workspace) |
-| Project-wide content search | Implemented (bounded Python scanner) |
+| Project-wide content search | Implemented (bounded Python scanner); selecting a hit jumps to its line |
+| Quick Open (Ctrl+P) | Fuzzy file navigation from the current workspace |
+| Go to Line (Ctrl+G) | VS Code-style :line[:column] parser |
+| Find/Replace (Ctrl+F/Ctrl+H) | Case-insensitive next-match, single replacement; full replace-all pending |
+| Editor tabs (Ctrl+W) | Active-tab close with unsaved-change protection |
+| Run current file | Local shell runner for Python, Bash, JavaScript |
+| AOI inspector | Local WGS84 GeoJSON Polygon/MultiPolygon validation, bbox and center |
+| AOI spatial search | Candidate GeoJSON files with overlapping bounding boxes; not exact intersection |
 | Git status / diff / staging / commit | Implemented via local Git executable |
 | Integrated shell | Implemented with a local PTY + pyte, line-entry input |
 | Extension catalog | Reads bundled and user `extension.toml` manifests |
 | Theming | Textual CSS ported from TUI Platform |
 | Keyboard | Ctrl+S, Ctrl+N, Ctrl+B, Ctrl+J, Ctrl+Shift+F/G |
 | VS Code extension API execution | Not implemented |
-| LSP / language diagnostics / autocomplete | Not implemented |
+| LSP / language diagnostics / autocomplete | Not implemented (VS Code-inspired quick access is not LSP) |
 | DAP debugging | Not implemented |
 | Python notebook kernel integration | Not implemented |
 | Native PDF / raster and remote collaboration viewers | Not implemented |
@@ -86,3 +93,30 @@ Tests are local by design. Automatic GitHub Actions build workflows remain
 manual-only as requested. The Rust source is **not** removed prematurely,
 because deleting it today would erase functionality still awaiting a Python
 port. A later parity-gated migration can retire those sources after tests.
+
+## VS Code and AOI integration scope
+
+The navigation and file-buffer behavior takes architectural inspiration from
+Microsoft VS Code's MIT-licensed open-source workbench, including text models,
+Quick Open and Go to Line. It does **not** embed the Electron application or
+execute unmodified VS Code extensions. VS Code's extension host and Monaco
+editor need a separate compatibility layer in a future migration stage.
+
+The Area-of-Interest (AOI) pane is intentionally local and offline. It supports
+WGS84 GeoJSON Polygon, MultiPolygon, Feature and FeatureCollection geometries,
+validates coordinate ranges and closed rings, and calculates a bounding box.
+The local catalog button finds GeoJSON files with intersecting **bounding
+boxes**, not precise geometry intersections. It does not download STAC items,
+perform map rendering, or implement auth providers yet.
+
+### Editor shortcuts
+
+- Ctrl+P: Quick Open files by relative path, name, or fuzzy characters.
+- Ctrl+G: Go to Line (enter `:42:5` for line 42, column 5).
+- Ctrl+F: Find next match in the active file.
+- Ctrl+H: Replace next using `old => new`.
+- Ctrl+W: Close current file (refuses to discard unsaved changes).
+- Ctrl+S: Save current file.
+- Ctrl+J: Toggle terminal.
+
+CI build workflows remain manually triggered only, at the user's request.
