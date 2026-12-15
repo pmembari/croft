@@ -454,6 +454,13 @@ impl App {
         let block_left = area.x + area.width / 8;
         let block_right = area.x + area.width - area.width / 8;
         let block_w = block_right.saturating_sub(block_left);
+        // Graphite is the compact graphical-looking local workspace surface.
+        // It uses Croft's existing Kitty/iTerm image layer and retains native
+        // hit-tested actions; no browser, HTTP listener or Node process.
+        if self.theme.id() == "graphite" {
+            self.render_welcome_graphite(frame, area);
+            return;
+        }
         // Croft Loch composes its own page: one centred column with a Start
         // list, the release card shortened rather than the list dropped.
         if let Some(t) = crate::theme::tones(self.theme) {
@@ -780,6 +787,124 @@ impl App {
                 && let Some(key) = self.welcome_bake_key()
             {
                 self.start_welcome_bake(key);
+            }
+        }
+    }
+
+    /// Minimal graphite welcome with a native Kitty-backed logo, subdued
+    /// typography, and working Start actions. It deliberately omits the
+    /// release-note wall without changing the note data or editor behavior.
+    /// The actions are registered with the same hit-testing as the Loch page.
+    fn render_welcome_graphite(&mut self, frame: &mut ratatui::Frame, area: Rect) {
+        use welcome::StartAction;
+        use crate::widgets::command_palette::Command;
+
+        if area.width < 18 || area.height < 6 {
+            return;
+        }
+        let midpoint = area.x + area.width / 2;
+        let center_y = area.y + area.height / 2;
+        let can_picture = self.inline_images_enabled() && self.cell_pixel.is_some();
+        let logo_w = area.width.saturating_sub(4).min(18);
+        let logo_h: u16 = if can_picture && area.height >= 12 { 5 } else { 1 };
+        let logo_y = center_y.saturating_sub(logo_h + 2).max(area.y);
+        let logo = WelcomeLayout {
+            cell_x: midpoint.saturating_sub(logo_w / 2),
+            cell_y: logo_y,
+            cell_w: logo_w,
+            cell_h: logo_h,
+        };
+        self.place_welcome_logo(logo);
+        let ink = self.theme.ui(Color::Rgb(0xd4, 0xd4, 0xd4));
+        let muted = self.theme.ui(Color::Rgb(0x9b, 0x9b, 0x9b));
+        let accent = self.theme.accent();
+        if !self.overlays.welcome.has_image() && self.welcome_bake.is_none() {
+            // Terminal fallback stays readable while a Kitty image is baking
+            // and on hosts without inline-image support.
+            let mark = "cr<>ft";
+            frame.buffer_mut().set_string(
+                midpoint.saturating_sub(mark.len() as u16 / 2),
+                logo_y + logo_h / 2,
+                mark,
+                Style::default().fg(ink).add_modifier(Modifier::BOLD),
+            );
+        }
+
+        let subtitle = "Local graphical workbench";
+        let hint = "Select a file from Explorer to start editing.";
+        let subtitle_y = logo_y + logo_h + 1;
+        if subtitle_y < area.bottom() && subtitle.len() as u16 <= area.width {
+            frame.buffer_mut().set_string(
+                midpoint.saturating_sub(subtitle.len() as u16 / 2),
+                subtitle_y,
+                subtitle,
+                Style::default().fg(muted),
+            );
+        }
+        let hint_y = subtitle_y + 2;
+        if hint_y < area.bottom() && hint.len() as u16 <= area.width {
+            frame.buffer_mut().set_string(
+                midpoint.saturating_sub(hint.len() as u16 / 2),
+                hint_y,
+                hint,
+                Style::default().fg(muted),
+            );
+        }
+
+        // Keep the familiar Start actions available with visible, hoverable
+        // targets instead of replacing them with nonfunctional HTML buttons.
+        let actions = [
+            ("New File", StartAction::Command(Command::NewUntitledFile)),
+            ("Open File", StartAction::Command(Command::QuickOpen)),
+            ("Commands", StartAction::CommandPalette),
+        ];
+        let actions_w: u16 = actions
+            .iter()
+            .map(|(label, _)| label.len() as u16 + 4)
+            .sum::<u16>()
+            + 2 * (actions.len() as u16 - 1);
+        let actions_y = hint_y + 3;
+        if actions_w <= area.width && actions_y + 1 < area.bottom() {
+            let mut x = midpoint.saturating_sub(actions_w / 2);
+            for (label, action) in actions {
+                let w = label.len() as u16 + 4;
+                let rect = Rect { x, y: actions_y, width: w, height: 1 };
+                let hovered = crate::widgets::hover::contains(rect, self.pointer_cell);
+                let bg = if hovered {
+                    self.theme.ui(Color::Rgb(0x3d, 0x3d, 0x3d))
+                } else {
+                    self.theme.ui(Color::Rgb(0x30, 0x30, 0x30))
+                };
+                frame.buffer_mut().set_string(
+                    x,
+                    actions_y,
+                    format!("  {label}  "),
+                    Style::default().fg(if hovered { accent } else { ink }).bg(bg),
+                );
+                self.welcome.push_start_row(rect, action);
+                x += w + 2;
+            }
+        }
+        // The tour remains reachable on first launch, without a huge button.
+        if !self.tour_done && self.tour.is_none() {
+            let label = "Take the Tour";
+            let tour_y = actions_y + 3;
+            if tour_y < area.bottom() {
+                let w = label.len() as u16;
+                let rect = Rect {
+                    x: midpoint.saturating_sub(w / 2),
+                    y: tour_y,
+                    width: w,
+                    height: 1,
+                };
+                let hovered = crate::widgets::hover::contains(rect, self.pointer_cell);
+                frame.buffer_mut().set_string(
+                    rect.x,
+                    tour_y,
+                    label,
+                    Style::default().fg(if hovered { accent } else { muted }),
+                );
+                self.welcome_tour_button = rect;
             }
         }
     }
