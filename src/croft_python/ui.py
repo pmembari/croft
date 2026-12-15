@@ -223,7 +223,7 @@ class CroftApp(App):
         self.query_one("#statusbar", Static).update(message)
 
     def show_section(self, section: str) -> None:
-        for name in ("explorer", "search", "git", "debug", "extensions", "aoi"):
+        for name in ("explorer", "search", "git", "debug", "extensions"):
             self.query_one(f"#pane-{name}").set_class(name == section, "active")
             self.query_one(f"#nav-{name}", Button).set_class(name == section, "selected")
         self.active_section = section
