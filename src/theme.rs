@@ -1501,6 +1501,18 @@ fn intern(s: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn graphite_is_an_installed_local_charcoal_theme() {
+        let graphite = Theme::from_id("graphite");
+        assert_eq!(graphite.id(), "graphite");
+        assert_eq!(graphite.editor_bg_rgb(), (0x1e, 0x1e, 0x1e));
+        assert_eq!(
+            graphite.surfaces().expect("graphite uses seamless surfaces").chrome,
+            (0x25, 0x25, 0x26)
+        );
+        assert_eq!(graphite.accent_rgb(), (0x37, 0x94, 0xff));
+    }
+
     fn high_contrast_pair() -> [Theme; 2] {
         [Theme::from_id("hc-black"), Theme::from_id("hc-light")]
     }
