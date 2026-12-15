@@ -9,7 +9,7 @@ description = "Local VS Code-inspired terminal workbench using Python and Textua
 readme = "README.md"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}
-dependencies = ["textual>=0.89,<9", "pyte>=0.8,<1"]
+dependencies = ["textual[syntax]>=0.89,<9", "pyte>=0.8,<1"]
 
 [project.scripts]
 croft = "croft_python.cli:main"

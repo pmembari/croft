@@ -50,7 +50,7 @@ workspace. Without it, the container filesystem is isolated.
 | Component | State |
 | --- | --- |
 | Local file explorer | Implemented with Textual DirectoryTree |
-| UTF-8 editor | Implemented with TextArea; open, edit, save and file tabs |
+| UTF-8 editor | Implemented with TextArea.code_editor, line numbers, syntax highlighting for bundled supported languages, save and file tabs |
 | File creation | Implemented (relative to workspace) |
 | Project-wide content search | Implemented (bounded Python scanner) |
 | Git status / diff / staging / commit | Implemented via local Git executable |

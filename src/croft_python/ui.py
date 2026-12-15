@@ -154,7 +154,7 @@ class CroftApp(App):
                     id="welcome",
                     markup=True,
                 )
-                yield TextArea(id="editor", show_line_numbers=True)
+                yield TextArea.code_editor(id="editor", theme="vscode_dark")
                 with Vertical(id="bottom"):
                     yield Static("TERMINAL  ·  local interactive shell", id="bottom-title")
                     yield TerminalPane(self.workspace.root, id="shell")
@@ -237,6 +237,28 @@ class CroftApp(App):
         self.current = resolved
         editor = self.query_one("#editor", TextArea)
         self.loading_editor = True
+        # Textual's native Tree-sitter highlighting works without Rust Croft.
+        # Only known built-in languages are selected; unsupported suffixes
+        # use the plain editor instead of failing to open local files.
+        languages = {
+            ".py": "python",
+            ".pyi": "python",
+            ".js": "javascript",
+            ".jsx": "javascript",
+            ".json": "json",
+            ".css": "css",
+            ".html": "html",
+            ".md": "markdown",
+            ".toml": "toml",
+        }
+        language = languages.get(resolved.suffix.casefold())
+        if language is not None:
+            try:
+                editor.language = language
+            except Exception:
+                editor.language = None
+        else:
+            editor.language = None
         editor.load_text(self.buffers[resolved])
         self.loading_editor = False
         editor.display = True
