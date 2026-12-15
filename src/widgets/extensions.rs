@@ -51,6 +51,13 @@ const REFRESH_GLYPH: char = '\u{eb37}';
 /// Each list item is two cells tall: mark + name + toggle on the first line,
 /// blurb on the second, like VS Code's two-line extension rows.
 const ROW_H: u16 = 2;
+/// Narrow sidebars put toggles on the second line so the name can use the
+/// full first line without changing the existing row geometry or actions.
+const COMPACT_CONTROLS_BELOW: u16 = 42;
+
+fn compact_controls(width: u16) -> bool {
+    width < COMPACT_CONTROLS_BELOW
+}
 
 /// A stable, opt-in information panel below the list on tall terminals. The
 /// list continues to use the exact same row geometry and click targets.
@@ -888,6 +895,7 @@ impl ExtensionsPanel {
         if y >= content_bottom {
             return;
         }
+        let compact = compact_controls(area.width);
         let sw_x = right.saturating_sub(SWITCH_ZONE);
         self.last_switch_left = sw_x;
         // The trash button sits just left of the switch; same column on every
@@ -968,14 +976,16 @@ impl ExtensionsPanel {
                 desc_style = desc_style.bg(bg);
             }
 
-            // Line 1: coloured language/file mark + name, clipped before the
-            // toggle (or before the trash button on a removable row), then the
-            // right-aligned controls.
-            let name_right = if item.removable {
+            // Compact sidebars give the name an entire line. Wider panels
+            // retain the established inline toggle layout.
+            let name_right = if compact {
+                right.saturating_sub(1)
+            } else if item.removable {
                 uninstall_x.saturating_sub(1)
             } else {
                 sw_x.saturating_sub(1)
             };
+            let controls_y = if compact { y + 1 } else { y };
             let (chip, chip_color) =
                 chip_for(&item.id).unwrap_or(('\u{25c6}', cx.theme.ui(ICON_CHIP_FALLBACK)));
             let mut chip_style = Style::default().fg(chip_color);
@@ -1007,9 +1017,9 @@ impl ExtensionsPanel {
                     .fg(pal.accent)
                     .bg(row_bg.unwrap_or(Color::Reset))
                     .add_modifier(Modifier::BOLD);
-                put_clipped(buf, sw_x, y, right, "+Add", add_style);
+                put_clipped(buf, sw_x, controls_y, right, "+Add", add_style);
             } else if !item.vscode {
-                draw_switch(buf, sw_x, y, item.enabled, row_bg, &pal);
+                draw_switch(buf, sw_x, controls_y, item.enabled, row_bg, &pal);
             }
             // A FROM VS CODE row with nothing to install has no control: the
             // blurb is the whole answer.
@@ -1023,16 +1033,25 @@ impl ExtensionsPanel {
                 let trash_style = Style::default()
                     .fg(crate::theme::BRAND_ORANGE)
                     .bg(row_bg.unwrap_or(Color::Reset));
-                buf.set_string(uninstall_x, y, TRASH_GLYPH.to_string(), trash_style);
+                buf.set_string(uninstall_x, controls_y, TRASH_GLYPH.to_string(), trash_style);
             }
 
-            // Line 2: the blurb.
+            // Line 2: the description never paints beneath compact controls.
             let line2_y = y + 1;
+            let description_right = if compact {
+                if item.removable {
+                    uninstall_x.saturating_sub(1)
+                } else {
+                    sw_x.saturating_sub(1)
+                }
+            } else {
+                right
+            };
             put_clipped(
                 buf,
                 area.x + 3,
                 line2_y,
-                right,
+                description_right,
                 &item.description,
                 desc_style,
             );
@@ -1517,9 +1536,59 @@ mod tests {
         let y = panel.row_hits[0].0;
         assert!(text.contains('…'), "truncated name must show ellipsis");
         assert_eq!(
-            buf[(panel.last_switch_left + 4, y)].symbol().chars().next(),
+            buf[(panel.last_switch_left + 4, y + 1)].symbol().chars().next(),
             Some(SWITCH_CAP_R),
-            "the switch cap must remain visible beside a long name"
+            "the switch cap must remain visible below a long name"
+        );
+    }
+
+    /// Narrow sidebars keep names readable while the existing click targets
+    /// and controls remain active.
+    #[test]
+    fn compact_sidebar_moves_controls_below_names_without_losing_hit_targets() {
+        let mut panel = ExtensionsPanel::new();
+        panel.set_items(vec![
+            ExtensionItem {
+                id: "lsp-python".into(),
+                name: "Python Language Tools".into(),
+                description: "Python analysis and completion".into(),
+                builtin: true,
+                enabled: true,
+                available: false,
+                removable: false,
+                vscode: false,
+                install: None,
+            },
+            ExtensionItem {
+                id: "custom".into(),
+                name: "Custom Extension".into(),
+                description: "An installed plugin".into(),
+                builtin: false,
+                enabled: true,
+                available: false,
+                removable: true,
+                vscode: false,
+                install: None,
+            },
+        ]);
+        let (buf, dump) = render(&mut panel, &ViewCx::default(), 34, 20);
+        assert!(dump.contains("Python Language Tools"), "name should fit: {dump}");
+        let first = panel.row_hits[0].0;
+        let sw_x = panel.last_switch_left;
+        assert_ne!(buf[(sw_x + 4, first)].symbol(), SWITCH_CAP_R.to_string());
+        assert_eq!(
+            buf[(sw_x + 4, first + 1)].symbol(),
+            SWITCH_CAP_R.to_string(),
+            "control is on the second line"
+        );
+        assert!(panel.click_action(sw_x + 2, first + 1));
+        assert_eq!(panel.row_at(first + 1), Some(0));
+        let second = panel.row_hits[1].0;
+        assert!(panel.click_uninstall(panel.last_uninstall_left, second + 1));
+        assert_eq!(
+            buf[(panel.last_uninstall_left, second + 1)].symbol(),
+            TRASH_GLYPH.to_string(),
+            "uninstall remains visible in compact mode"
         );
     }
 
