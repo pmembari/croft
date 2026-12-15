@@ -796,8 +796,8 @@ impl App {
     /// release-note wall without changing the note data or editor behavior.
     /// The actions are registered with the same hit-testing as the Loch page.
     fn render_welcome_graphite(&mut self, frame: &mut ratatui::Frame, area: Rect) {
-        use welcome::StartAction;
         use crate::widgets::command_palette::Command;
+        use welcome::StartAction;
 
         if area.width < 18 || area.height < 6 {
             return;
@@ -806,7 +806,11 @@ impl App {
         let center_y = area.y + area.height / 2;
         let can_picture = self.inline_images_enabled() && self.cell_pixel.is_some();
         let logo_w = area.width.saturating_sub(4).min(18);
-        let logo_h: u16 = if can_picture && area.height >= 12 { 5 } else { 1 };
+        let logo_h: u16 = if can_picture && area.height >= 12 {
+            5
+        } else {
+            1
+        };
         let logo_y = center_y.saturating_sub(logo_h + 2).max(area.y);
         let logo = WelcomeLayout {
             cell_x: midpoint.saturating_sub(logo_w / 2),
@@ -868,7 +872,12 @@ impl App {
             let mut x = midpoint.saturating_sub(actions_w / 2);
             for (label, action) in actions {
                 let w = label.len() as u16 + 4;
-                let rect = Rect { x, y: actions_y, width: w, height: 1 };
+                let rect = Rect {
+                    x,
+                    y: actions_y,
+                    width: w,
+                    height: 1,
+                };
                 let hovered = crate::widgets::hover::contains(rect, self.pointer_cell);
                 let bg = if hovered {
                     self.theme.ui(Color::Rgb(0x3d, 0x3d, 0x3d))
