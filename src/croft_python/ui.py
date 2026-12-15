@@ -32,6 +32,7 @@ from .navigation import find_next, parse_goto_line, quick_file_matches
 from .extensions import Extension, read_extensions
 from .lsp import LanguageClient, server_for
 from .extension_host import ExtensionHost
+from .vscode_source import VSCodeSource, toggle_line_comment
 from .terminal import TerminalPane
 from .workspace import SearchHit, Workspace, WorkspaceError
 
@@ -75,6 +76,7 @@ DataTable > .datatable--cursor { background: #244b4b; color: #f1f5f9; }
 #git-message { height: 3; }
 #query-input, #new-path, #extension-filter { height: 3; }
 #extensions-note { height: 3; color: #a0aab8; }
+#vscode-source-status { height: 3; padding: 0 1; color: #5eead4; }
 #quick-command { display: none; height: 3; border: round #5eead4; dock: top; }
 #quick-results { display: none; height: 11; border: round #334155; dock: top; }
 #aoi-summary { height: 8; color: #e5e7eb; padding: 1 1; background: #171d25; }
@@ -94,6 +96,7 @@ class CroftApp(App):
         Binding("ctrl+n", "focus_new", "New file"),
         Binding("ctrl+j", "toggle_terminal", "Terminal"),
         Binding("ctrl+space", "complete_code", "Complete", priority=True),
+        Binding("ctrl+slash", "toggle_comment", "Toggle Comment", priority=True),
         Binding("ctrl+p", "quick_open", "Quick Open", priority=True),
         Binding("ctrl+g", "goto_line", "Go to Line", priority=True),
         Binding("ctrl+f", "find_editor", "Find", priority=True),
@@ -121,6 +124,7 @@ class CroftApp(App):
         self.lsp_clients = {}
         self.lsp_lock = asyncio.Lock()
         self.extension_host = ExtensionHost()
+        self.vscode_source = VSCodeSource()
         self.selected_extension = None
         self.quick_mode = ""
         self.quick_paths: list[Path] = []
@@ -171,6 +175,11 @@ class CroftApp(App):
                     yield Static(
                         "Select an extension; activate only trusted Python code",
                         id="extensions-note",
+                    )
+                    yield Static(
+                        f"VS Code source: {self.vscode_source.root or 'not found'} "
+                        f"({self.vscode_source.language_count} language entries)",
+                        id="vscode-source-status",
                     )
                     yield Input(placeholder="Filter extensions", id="extension-filter")
                     yield DataTable(id="extensions-table", cursor_type="row")
@@ -566,6 +575,34 @@ class CroftApp(App):
         for client in self.lsp_clients.values():
             await client.close()
 
+    def action_toggle_comment(self) -> None:
+        """Use the comment marker from the actual VS Code built-in language config."""
+        if self.current is None:
+            return
+        marker = self.vscode_source.line_comment_for(self.current)
+        if marker is None:
+            self.notify(
+                "No VS Code line-comment configuration for this file. "
+                "Set CROFT_VSCODE_ROOT to a local pmembari/vscode checkout.",
+                severity="warning",
+            )
+            return
+        editor = self.query_one("#editor", TextArea)
+        row, column = editor.cursor_location
+        lines = editor.text.split("\n")
+        if row >= len(lines):
+            return
+        original = lines[row]
+        replacement = toggle_line_comment(original, marker)
+        if replacement == original:
+            return
+        editor.replace(replacement, (row, 0), (row, len(original)))
+        editor.move_cursor((row, min(column + len(replacement) - len(original), len(replacement))))
+        self._status(
+            f"VS Code {self.vscode_source.language_for(self.current).language_id}"
+            f" · toggle comment ({marker})"
+        )
+
     def action_save(self) -> None:
         if self.current is None:
             self.notify("Open or create a file first")
@@ -613,7 +650,19 @@ class CroftApp(App):
             ".md": "markdown",
             ".toml": "toml",
         }
-        language = languages.get(resolved.suffix.casefold())
+        contributed = self.vscode_source.language_for(resolved)
+        source_language = contributed.language_id if contributed else None
+        # Textual's native Tree-sitter list differs from VS Code's language
+        # registry; use contributed IDs wherever supported, falling back to
+        # the previous known language mapping for other suffixes.
+        if source_language in {
+            "python", "javascript", "json", "css", "html", "markdown", "toml"
+        }:
+            language = source_language
+        elif source_language in {"typescript", "typescriptreact", "javascriptreact"}:
+            language = "javascript"
+        else:
+            language = languages.get(resolved.suffix.casefold())
         if language is not None:
             try:
                 editor.language = language

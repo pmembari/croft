@@ -120,3 +120,34 @@ perform map rendering, or implement auth providers yet.
 - Ctrl+J: Toggle terminal.
 
 CI build workflows remain manually triggered only, at the user's request.
+
+## VS Code fork source integration
+
+Croft's Textual editor now reads real language registrations and language
+configuration files from **pmembari/vscode** instead of requiring a hardcoded
+reimplementation of all file extensions. Install the fork alongside Croft:
+
+```bash
+cd ~/Desktop/p/P
+git clone --filter=blob:none https://github.com/pmembari/vscode.git
+cd croft
+CROFT_VSCODE_ROOT=../vscode hatch run croft .
+```
+
+The Python adapter reads `extensions/*/package.json` and the contributed
+`language-configuration.json` files from the local VS Code fork.
+`Ctrl+/` toggles the current line comment using the **actual contributed
+language marker**. The Extensions sidebar reports the detected source
+checkout and number of registered language entries.
+
+The VS Code source is read as data; Croft does not compile Electron, run
+a browser server or import VS Code's TypeScript text model into Python.
+A full JavaScript VS Code extension host is a separate, significant project:
+VS Code's extension host depends on its workbench IPC/RPC services and API
+implementations. This implementation deliberately makes no claim to run
+ordinary VS Code marketplace extensions yet. Trusted Croft-native Python
+extensions and its local LSP client continue to work independently.
+
+This source integration reads only local files and does not download the
+large fork automatically. The application still works without the fork,
+using its original Textual syntax language mappings.

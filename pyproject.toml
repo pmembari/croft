@@ -41,7 +41,7 @@ skip-install = false
 dependencies = ["pytest>=8,<10"]
 
 [tool.hatch.envs.test.scripts]
-test = "pytest -q tests/test_python_workspace.py tests/test_python_extensions.py tests/test_python_navigation.py tests/test_python_aoi.py"
+test = "pytest -q tests/test_python_workspace.py tests/test_python_extensions.py tests/test_python_navigation.py tests/test_python_aoi.py tests/test_python_vscode_source.py"
 
 [tool.hatch.envs.lint]
 installer = "uv"
