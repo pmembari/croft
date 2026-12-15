@@ -63,7 +63,7 @@ fn compact_controls(width: u16) -> bool {
 /// list continues to use the exact same row geometry and click targets.
 const DETAILS_H: u16 = 7;
 const DETAILS_MIN_H: u16 = 36;
-const DETAILS_MIN_W: u16 = 28;
+const DETAILS_MIN_W: u16 = COMPACT_CONTROLS_BELOW;
 
 /// Return the available layout for the details card; short or narrow sidebars
 /// keep their complete height for the existing extension list.
@@ -970,7 +970,10 @@ impl ExtensionsPanel {
 
             let name_fg = if item.enabled { NAME_FG } else { DESC_FG };
             let mut name_style = Style::default().fg(name_fg).add_modifier(Modifier::BOLD);
-            let mut desc_style = Style::default().fg(DESC_FG).add_modifier(Modifier::ITALIC);
+            let mut desc_style = Style::default().fg(DESC_FG);
+            if !compact {
+                desc_style = desc_style.add_modifier(Modifier::ITALIC);
+            }
             if let Some(bg) = row_bg {
                 name_style = name_style.bg(bg);
                 desc_style = desc_style.bg(bg);
@@ -1540,6 +1543,12 @@ mod tests {
             Some(SWITCH_CAP_R),
             "the switch cap must remain visible below a long name"
         );
+    }
+
+    #[test]
+    fn narrow_sidebar_does_not_reserve_seven_rows_for_details() {
+        assert!(details_rect(Rect::new(0, 0, 34, 50)).is_none());
+        assert!(details_rect(Rect::new(0, 0, 44, 50)).is_some());
     }
 
     /// Narrow sidebars keep names readable while the existing click targets
