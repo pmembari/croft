@@ -30,6 +30,8 @@ from textual.widgets import (
 from .aoi import AOIError, inspect_path, intersecting_geojson_paths
 from .navigation import find_next, parse_goto_line, quick_file_matches
 from .extensions import Extension, read_extensions
+from .lsp import LanguageClient, server_for
+from .extension_host import ExtensionHost
 from .terminal import TerminalPane
 from .workspace import SearchHit, Workspace, WorkspaceError
 
@@ -91,6 +93,7 @@ class CroftApp(App):
         Binding("ctrl+s", "save", "Save", priority=True),
         Binding("ctrl+n", "focus_new", "New file"),
         Binding("ctrl+j", "toggle_terminal", "Terminal"),
+        Binding("ctrl+space", "complete_code", "Complete", priority=True),
         Binding("ctrl+p", "quick_open", "Quick Open", priority=True),
         Binding("ctrl+g", "goto_line", "Go to Line", priority=True),
         Binding("ctrl+f", "find_editor", "Find", priority=True),
@@ -115,6 +118,10 @@ class CroftApp(App):
         self.search_hits: list[SearchHit] = []
         self.extension_by_id: dict[str, Extension] = {}
         self.show_terminal = True
+        self.lsp_clients = {}
+        self.lsp_lock = asyncio.Lock()
+        self.extension_host = ExtensionHost()
+        self.selected_extension = None
         self.quick_mode = ""
         self.quick_paths: list[Path] = []
         self.aoi_bounds = None
@@ -128,7 +135,7 @@ class CroftApp(App):
                 yield Button("⑂", id="nav-git", tooltip="Source Control")
                 yield Button("▶", id="nav-debug", tooltip="Run and Debug")
                 yield Button("▦", id="nav-extensions", tooltip="Extensions")
-                yield Button("⌗", id="nav-aoi", tooltip="AOI / GeoJSON")
+
             with Vertical(id="sidebar"):
                 yield Static("EXPLORER", id="sidebar-title")
                 with Vertical(id="pane-explorer", classes="side-pane active"):
@@ -162,11 +169,13 @@ class CroftApp(App):
                     yield Button("Run active file", id="run-file", variant="primary")
                 with Vertical(id="pane-extensions", classes="side-pane"):
                     yield Static(
-                        "Bundled extension registry (execution host not yet ported)",
+                        "Select an extension; activate only trusted Python code",
                         id="extensions-note",
                     )
                     yield Input(placeholder="Filter extensions", id="extension-filter")
                     yield DataTable(id="extensions-table", cursor_type="row")
+                    yield Button("Activate trusted extension", id="activate-extension")
+                    yield Input(placeholder="Extension command name", id="extension-command")
                 with Vertical(id="pane-aoi", classes="side-pane"):
                     yield Static(
                         "Local GeoJSON AOI · WGS84 bounds and candidate footprint search",
@@ -373,6 +382,17 @@ class CroftApp(App):
 
     @on(DataTable.RowSelected, "#quick-results")
     async def quick_selected(self, event: DataTable.RowSelected) -> None:
+        if self.quick_mode == "completion":
+            editor = self.query_one("#editor", TextArea)
+            if (self.current, editor.text, editor.cursor_location) == self.completion_snapshot:
+                item = self.completion_items[int(event.row_key.value)]
+                row, col = editor.cursor_location
+                import re
+                prefix = re.search(r"\w*$", editor.text.split("\n")[row][:col])
+                start = prefix.start() if prefix else col
+                editor.replace(item.get("insertText", item.get("label", "")), (row, start), (row, col))
+            self.action_dismiss_quick()
+            return
         try:
             path = self.quick_paths[int(event.row_key.value)]
         except (ValueError, IndexError, TypeError):
@@ -476,6 +496,76 @@ class CroftApp(App):
         self.query_one("#shell", TerminalPane).send(shlex.join(command) + "\n")
         self._status(f"Running {self.current.name} in local terminal")
 
+    @on(Input.Submitted, "#extension-command")
+    def execute_extension_command(self, event):
+        try:
+            result = self.extension_host.execute(event.value)
+            self.notify(str(result) if result is not None else "Command executed")
+        except Exception as exc:
+            self.notify(str(exc), severity="error")
+
+    def _diagnostics(self, params):
+        if self.current and params.get("uri") == self.current.as_uri():
+            items = params.get("diagnostics", [])
+            self._status(f"LSP: {len(items)} diagnostics" + (f" · {items[0].get('message', '')}" if items else ""))
+
+    async def _sync_lsp(self):
+        path = self.current
+        if path is None:
+            return None
+        text = self.query_one("#editor", TextArea).text
+        config = server_for(path)
+        if not config:
+            return None
+        language, command = config
+        key = tuple(command)
+        async with self.lsp_lock:
+            client = self.lsp_clients.get(key)
+            if client is None:
+                client = LanguageClient(self.workspace.root, command, self._diagnostics)
+                try:
+                    await client.start()
+                except Exception:
+                    await client.close()
+                    return None
+                self.lsp_clients[key] = client
+            try:
+                await client.sync(path, language, text)
+            except Exception:
+                return None
+        return client
+
+    async def action_complete_code(self):
+        path = self.current
+        if path is None:
+            return
+        editor = self.query_one("#editor", TextArea)
+        text, cursor = editor.text, editor.cursor_location
+        client = await self._sync_lsp()
+        if client is None:
+            self.notify("No language server available. Install ty for Python with uv tool install ty.")
+            return
+        try:
+            items = await client.complete(path, *cursor, text)
+        except Exception as exc:
+            self.notify(str(exc), severity="error")
+            return
+        if self.current != path or editor.text != text or editor.cursor_location != cursor:
+            return
+        self.completion_items = [item for item in items if item.get("insertTextFormat", 1) == 1][:80]
+        self.completion_snapshot = (path, text, cursor)
+        self.quick_mode = "completion"
+        table = self.query_one("#quick-results", DataTable)
+        table.clear()
+        for i, item in enumerate(self.completion_items):
+            table.add_row(str(item.get("label", "")), key=str(i))
+        table.display = True
+        table.focus()
+
+    async def on_unmount(self):
+        for client in self.lsp_clients.values():
+            await client.close()
+
     def action_save(self) -> None:
         if self.current is None:
             self.notify("Open or create a file first")
@@ -538,6 +628,7 @@ class CroftApp(App):
         await self._update_tabs()
         editor.focus()
         self._status(self.workspace.relative(resolved))
+        self.run_worker(self._sync_lsp(), group="lsp-sync")
 
     async def _update_tabs(self) -> None:
         tabs = self.query_one("#file-tabs", Horizontal)
@@ -557,6 +648,7 @@ class CroftApp(App):
     def editor_changed(self, event: TextArea.Changed) -> None:
         if not self.loading_editor and self.current is not None:
             self.buffers[self.current] = event.text_area.text
+            self.run_worker(self._sync_lsp(), group="lsp-sync")
             self.run_worker(self._update_tabs(), group="tabs", exclusive=True)
 
     @on(DirectoryTree.FileSelected, "#explorer-tree")
@@ -633,6 +725,7 @@ class CroftApp(App):
     def extension_selected(self, event: DataTable.RowSelected) -> None:
         ext = self.extension_by_id.get(str(event.row_key.value))
         if ext:
+            self.selected_extension = ext.identifier
             self._status(f"{ext.name}: {ext.description}")
 
     @on(Input.Changed, "#extension-filter")
@@ -659,7 +752,13 @@ class CroftApp(App):
     @on(Button.Pressed)
     async def button_pressed(self, event: Button.Pressed) -> None:
         identifier = event.button.id or ""
-        if identifier.startswith("nav-"):
+        if identifier == "activate-extension":
+            try:
+                self.extension_host.activate(self.selected_extension)
+                self.notify("Extension activated")
+            except Exception as exc:
+                self.notify(str(exc), severity="error")
+        elif identifier.startswith("nav-"):
             self.show_section(identifier[4:])
         elif identifier.startswith("tab-"):
             index = int(identifier[4:])
