@@ -3,7 +3,7 @@
 This migration uses the same conventions as
 [pmembari/tui-platform](https://github.com/pmembari/tui-platform):
 
-- **Hatchling** for packaging, a `src/` Python package, version from `__about__.py`,
+- **Hatchling + uv** for packaging and environment installation, a `src/` Python package, version from `__about__.py`,
   test environment scripts and an installable console command.
 - **Textual** for local CSS-styled TUI widgets (matching tui-platform's
   background, panel, controls, hover, focus and accent colors).
@@ -16,24 +16,24 @@ This migration uses the same conventions as
 
 ## Install locally
 
-Python 3.11+ is required (Rocky Linux build uses Python 3.12).
+Python 3.12–3.14 is required (Rocky Linux build uses Python 3.12).
 
 ```sh
 cd ~/Desktop/p/P/croft
-python3 -m pip install -e .
-croft .
-# or:
-python3 -m croft_python .
+uv tool install hatch --with uv
+hatch env create
+hatch run croft .
 ```
 
 For a Hatch-managed environment:
 
 ```sh
-python3 -m pip install hatch
 hatch run test:test
 hatch run lint:check
-hatch run python -m croft_python .
+hatch run croft .
 ```
+
+The default development environment uses Hatch’s normal user-writable location; the production environment uses `/app/envs/env_croft` inside Rocky Linux. Both use `installer = "uv"`. Existing pytest tests are retained rather than switching test runners.
 
 For the Rocky container build:
 

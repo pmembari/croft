@@ -1,5 +1,5 @@
-> **Python migration (Hatch + Textual + Rocky Linux):** The new local Python
-> workbench is available on `main` via `pip install -e .` and `croft .`.
+> **Python migration (Hatch + uv + Textual + Rocky Linux):** The new local Python
+> workbench is available on `main` via `hatch run croft .`.
 > It provides a native file explorer, editor, Git controls, search, bundled
 > extension registry and a PTY shell without a browser or localhost. This is
 > an **active migration, not full parity** with the Rust editor yet; LSP/DAP,
@@ -9,8 +9,8 @@
 >
 > ```bash
 > cd ~/Desktop/p/P/croft
-> python3 -m pip install -e .
-> croft .
+> uv tool install hatch --with uv
+> hatch run croft .
 > ```
 
 <div align="center">
