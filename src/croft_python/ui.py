@@ -97,6 +97,7 @@ class CroftApp(App):
         Binding("ctrl+j", "toggle_terminal", "Terminal"),
         Binding("ctrl+space", "complete_code", "Complete", priority=True),
         Binding("ctrl+slash", "toggle_comment", "Toggle Comment", priority=True),
+        Binding("ctrl+underscore", "toggle_comment", show=False, priority=True),
         Binding("ctrl+p", "quick_open", "Quick Open", priority=True),
         Binding("ctrl+g", "goto_line", "Go to Line", priority=True),
         Binding("ctrl+f", "find_editor", "Find", priority=True),
@@ -597,7 +598,7 @@ class CroftApp(App):
         if replacement == original:
             return
         editor.replace(replacement, (row, 0), (row, len(original)))
-        editor.move_cursor((row, min(column + len(replacement) - len(original), len(replacement))))
+        editor.move_cursor((row, max(0, min(column + len(replacement) - len(original), len(replacement)))))
         self._status(
             f"VS Code {self.vscode_source.language_for(self.current).language_id}"
             f" · toggle comment ({marker})"

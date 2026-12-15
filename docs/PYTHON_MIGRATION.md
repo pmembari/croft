@@ -129,8 +129,10 @@ reimplementation of all file extensions. Install the fork alongside Croft:
 
 ```bash
 cd ~/Desktop/p/P
-git clone --filter=blob:none https://github.com/pmembari/vscode.git
-cd croft
+git clone --filter=blob:none --sparse https://github.com/pmembari/vscode.git
+cd vscode
+git sparse-checkout set extensions
+cd ../croft
 CROFT_VSCODE_ROOT=../vscode hatch run croft .
 ```
 
