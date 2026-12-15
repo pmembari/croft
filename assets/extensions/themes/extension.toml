@@ -86,6 +86,42 @@ syn_type = "#4ec9b0"
 syn_tag = "#569cd6"
 syn_fg = "#d4d4d4"
 
+# --- Croft Platform: direct color-token port of pmembari/tui-platform's
+# Textual THEME (src/platform_tui/app.py / harbor/app.py).
+# No Textual runtime, localhost, Node.js or Chromium dependency is introduced.
+# The same Rust editor, terminal, Git, extension registry and keyboard actions
+# are kept; this is a native Ratatui surface theme with Kitty SVG images.
+[[themes]]
+id = "platform"
+label = "Croft Platform (Textual-inspired)"
+background = "#10151c"
+accent = "#5eead4"
+selection = "#244b4b"
+search = "#10151c"
+button = "#164e63"
+gradient = false
+surfaces = true
+chrome = "#171d25"
+raised = "#24303c"
+hairline = "#334155"
+fg_muted = "#a0aab8"
+osk_key = "#24303c"
+osk_special = "#171d25"
+osk_armed = "#164e63"
+tab_strip = "#171d25"
+tab_inactive = "#24303c"
+tab_active = "#244b4b"
+tab_hover = "#334155"
+tab_close_pill = "#475569"
+syn_comment = "#6b8591"
+syn_keyword = "#c792ea"
+syn_string = "#a3d8b8"
+syn_constant = "#e6b96b"
+syn_function = "#70d9ce"
+syn_type = "#82aaff"
+syn_tag = "#5eead4"
+syn_fg = "#e5e7eb"
+
 # --- Croft Loch: Croft Black's OLED canvas and teal brand, drawn as layered
 # surfaces instead of boxed panes (`surfaces`). The editor and terminal sit
 # on the black canvas; the side bar, activity bar, tab strip, panel title row

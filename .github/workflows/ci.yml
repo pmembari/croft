@@ -14,16 +14,11 @@ name: CI
 # need a working cross C compiler and a check alone fails before it can prove
 # anything useful.
 
+# Automatic GitHub Actions are temporarily paused at the owner's request.
+# Retained as manual-only workflows for future restoration.
 on:
-  push:
-    branches: [main]
-  # No `labeled` type here, on purpose: every job below would re-run each time
-  # any label is added. macos.yml, which a label does start, says more.
-  pull_request:
+  workflow_dispatch:
 
-# Every job here only reads the checkout; none writes to the repo, its issues
-# or its PRs. Without this the token gets the repository default, which can be
-# read-write. A job that ever needs more asks for it in its own block.
 permissions:
   contents: read
 

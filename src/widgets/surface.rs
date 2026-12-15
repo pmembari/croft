@@ -22,6 +22,114 @@ use crate::gradient::{GRAD_TL, GRAD_TR, lerp_rgb, rgb_color};
 use crate::theme::Theme;
 use crate::theme::{Tones, tones};
 
+/// Unified native control styling adapted from tui-platform's Textual THEME.
+/// The tokens match its dark canvas, panel, controls, hover, focus and primary
+/// button definitions. No CSS runtime or network service is involved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlatformStyle {
+    pub canvas: Color,
+    pub panel: Color,
+    pub control: Color,
+    pub hovered: Color,
+    pub outline: Color,
+    pub accent: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub primary: Color,
+    pub selection: Color,
+}
+
+impl PlatformStyle {
+    /// Only the opt-in Platform theme gets this control vocabulary; other
+    /// Croft themes retain every previous pixel and interaction.
+    pub fn from_theme(theme: Theme) -> Option<Self> {
+        (theme.id() == "platform").then(|| {
+            let surfaces = theme.surfaces().expect("platform declares surfaces");
+            Self {
+                canvas: theme.editor_bg(),
+                panel: surfaces.chrome(),
+                control: surfaces.raised(),
+                hovered: Color::Rgb(0x33, 0x41, 0x55),
+                outline: Color::Rgb(0x47, 0x55, 0x69),
+                accent: theme.accent(),
+                text: Color::Rgb(0xe5, 0xe7, 0xeb),
+                muted: surfaces.muted(),
+                primary: theme.button(),
+                selection: theme.selection(),
+            }
+        })
+    }
+
+    /// The same button states as tui-platform: dark base, slate on hover,
+    /// teal focus, and deep cyan primary buttons.
+    pub fn button(self, primary: bool, hovered: bool, focused: bool) -> (Color, Color, Color) {
+        let fill = match (primary, hovered) {
+            (true, true) => Color::Rgb(0x1b, 0x66, 0x75),
+            (true, false) => self.primary,
+            (false, true) => self.hovered,
+            (false, false) => self.control,
+        };
+        let text = if primary {
+            Color::Rgb(0xf0, 0xfd, 0xfa)
+        } else if hovered {
+            Color::White
+        } else {
+            self.text
+        };
+        (fill, text, if focused { self.accent } else { self.outline })
+    }
+}
+
+/// Draw a compact native Textual-inspired button; preserve the caller's
+/// rectangle as its clickable hit target. The returned face excludes the
+/// rounded half-block caps, so callers can position the label accurately.
+pub fn paint_platform_button(
+    buf: &mut Buffer,
+    area: Rect,
+    theme: Theme,
+    primary: bool,
+    hovered: bool,
+    focused: bool,
+) -> Option<(Rect, Color)> {
+    let palette = PlatformStyle::from_theme(theme)?;
+    let (fill, ink, edge) = palette.button(primary, hovered, focused);
+    let face = paint_soft_button(buf, area, fill, true, true);
+    if face.is_empty() {
+        return None;
+    }
+    // Focus is a one-cell color shift in terminal mode, not a layout change.
+    if focused {
+        let y = area.y + area.height / 2;
+        if area.x < buf.area.right() {
+            buf[(area.x, y)].set_fg(edge);
+        }
+        let x = area.right().saturating_sub(1);
+        if x < buf.area.right() {
+            buf[(x, y)].set_fg(edge);
+        }
+    }
+    Some((face, ink))
+}
+
+/// Paint a one-row input, preserving the existing search/clear/refresh cells
+/// and their exact hit zones. Outline ink becomes teal when focused.
+pub fn paint_platform_input(buf: &mut Buffer, area: Rect, theme: Theme, focused: bool) -> bool {
+    let Some(palette) = PlatformStyle::from_theme(theme) else {
+        return false;
+    };
+    let area = area.intersection(buf.area);
+    if area.width < 2 || area.height == 0 {
+        return false;
+    }
+    buf.set_style(area, Style::default().bg(palette.canvas).fg(palette.text));
+    let edge = if focused { palette.accent } else { palette.outline };
+    for y in area.top()..area.bottom() {
+        buf[(area.x, y)].set_symbol("▕").set_fg(edge);
+        buf[(area.right() - 1, y)].set_symbol("▏").set_fg(edge);
+    }
+    true
+}
+
 /// The selected row's accent bar: a quarter-cell stripe on the row's left
 /// edge, the same mark the activity bar puts beside the active view.
 pub const ROW_BAR: &str = "\u{258e}";
@@ -1077,6 +1185,21 @@ pub fn put_clipped(buf: &mut Buffer, x: u16, y: u16, right: u16, s: &str, style:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn platform_controls_follow_textual_hover_and_focus_tokens() {
+        let p = super::PlatformStyle::from_theme(crate::theme::Theme::from_id("platform"))
+            .expect("platform controls");
+        assert_eq!(p.control, ratatui::style::Color::Rgb(0x24, 0x30, 0x3c));
+        assert_eq!(p.hovered, ratatui::style::Color::Rgb(0x33, 0x41, 0x55));
+        assert_eq!(p.button(false, false, false).0, p.control);
+        assert_eq!(p.button(false, true, false).0, p.hovered);
+        assert_eq!(p.button(true, false, true).2, p.accent);
+        assert!(
+            super::PlatformStyle::from_theme(crate::theme::Theme::BLACK).is_none(),
+            "other themes remain visually unchanged"
+        );
+    }
+
     use super::*;
     use ratatui::widgets::Widget;
 

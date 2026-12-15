@@ -10,14 +10,11 @@ name: SonarQube Cloud
 # (secrets are withheld there) and on checkouts where the secret has not been
 # configured yet - analysis coverage degrades, CI does not break.
 
+# Automatic GitHub Actions are temporarily paused at the owner's request.
+# Retained as manual-only workflows for future restoration.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
-# The scan authenticates to SonarQube Cloud with SONAR_TOKEN and PR decoration
-# goes through SonarCloud's own GitHub App, so the workflow token only has to
-# read the checkout.
 permissions:
   contents: read
 

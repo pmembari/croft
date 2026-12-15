@@ -457,7 +457,7 @@ impl App {
         // Graphite is the compact graphical-looking local workspace surface.
         // It uses Croft's existing Kitty/iTerm image layer and retains native
         // hit-tested actions; no browser, HTTP listener or Node process.
-        if self.theme.id() == "graphite" {
+        if matches!(self.theme.id(), "graphite" | "platform") {
             self.render_welcome_graphite(frame, area);
             return;
         }
@@ -819,8 +819,9 @@ impl App {
             cell_h: logo_h,
         };
         self.place_welcome_logo(logo);
-        let ink = self.theme.ui(Color::Rgb(0xd4, 0xd4, 0xd4));
-        let muted = self.theme.ui(Color::Rgb(0x9b, 0x9b, 0x9b));
+        let platform = crate::widgets::surface::PlatformStyle::from_theme(self.theme);
+        let ink = platform.map_or(self.theme.ui(Color::Rgb(0xd4, 0xd4, 0xd4)), |p| p.text);
+        let muted = platform.map_or(self.theme.ui(Color::Rgb(0x9b, 0x9b, 0x9b)), |p| p.muted);
         let accent = self.theme.accent();
         if !self.overlays.welcome.has_image() && self.welcome_bake.is_none() {
             // Terminal fallback stays readable while a Kitty image is baking
@@ -884,12 +885,33 @@ impl App {
                 } else {
                     self.theme.ui(Color::Rgb(0x30, 0x30, 0x30))
                 };
-                frame.buffer_mut().set_string(
-                    x,
-                    actions_y,
-                    format!("  {label}  "),
-                    Style::default().fg(if hovered { accent } else { ink }).bg(bg),
-                );
+                if let Some((face, ink)) = crate::widgets::surface::paint_platform_button(
+                    frame.buffer_mut(),
+                    rect,
+                    self.theme,
+                    false,
+                    hovered,
+                    false,
+                ) {
+                    let label_x = face.x + face.width.saturating_sub(label.len() as u16) / 2;
+                    frame.buffer_mut().set_string(
+                        label_x,
+                        actions_y,
+                        label,
+                        Style::default().fg(ink).bg(if hovered {
+                            platform.expect("platform theme").hovered
+                        } else {
+                            platform.expect("platform theme").control
+                        }),
+                    );
+                } else {
+                    frame.buffer_mut().set_string(
+                        x,
+                        actions_y,
+                        format!("  {label}  "),
+                        Style::default().fg(if hovered { accent } else { ink }).bg(bg),
+                    );
+                }
                 self.welcome.push_start_row(rect, action);
                 x += w + 2;
             }

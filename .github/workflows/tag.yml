@@ -27,14 +27,11 @@ name: tag
 # the version. An existing tag is never moved: that would change what a
 # published release points at.
 
+# Automatic GitHub Actions are temporarily paused at the owner's request.
+# Retained as manual-only workflows for future restoration.
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
-# Two merges in quick succession must not race to read "no tag yet" for the
-# same version. Queued, not cancelled: a cancelled run is a merge left untagged.
-# By default a group keeps one pending run and a newer one replaces it (tag
-# runs were cancelled that way), so every queued run waits its turn instead.
 concurrency:
   group: tag-main
   cancel-in-progress: false

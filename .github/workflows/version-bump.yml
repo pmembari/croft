@@ -38,21 +38,11 @@
 # sends that version to crates.io once that release is out.
 name: version bump
 
+# Automatic GitHub Actions are temporarily paused at the owner's request.
+# Retained as manual-only workflows for future restoration.
 on:
-  push:
-    branches: [main]
-  # For a minor or major release: run it by hand on main. With no feature,
-  # fix or dependency change pending (no fragment, or only refactor ones) it
-  # releases nothing, as a push would.
   workflow_dispatch:
-    inputs:
-      bump:
-        description: Which component to bump (MINOR and PATCH stay below 1000)
-        type: choice
-        options: [patch, minor, major]
-        default: patch
 
-# The job writes through the deploy key, never the workflow token.
 permissions:
   contents: read
 

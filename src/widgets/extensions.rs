@@ -239,10 +239,12 @@ const TRASH_GLYPH: char = '\u{ea81}';
 /// active [`Theme`] so the Black theme wears the brand teal where the Dark-Blue
 /// theme keeps the historical VS Code blue.
 struct Palette {
-    accent: Color,    // magnifier glyph
-    selection: Color, // selected-row fill
-    search_bg: Color, // filter input fill
-    switch_on: Color, // lit toggle track
+    accent: Color,     // magnifier glyph
+    selection: Color,  // selected-row fill
+    search_bg: Color,  // filter input fill
+    switch_on: Color,  // lit toggle track
+    switch_off: Color, // dim toggle track
+    knob_off: Color,   // disabled knob ink
 }
 
 impl Palette {
@@ -255,6 +257,10 @@ impl Palette {
             selection: theme.selection(),
             search_bg: theme.search_bg(),
             switch_on: theme.button(),
+            switch_off: crate::widgets::surface::PlatformStyle::from_theme(theme)
+                .map_or(SWITCH_OFF_TRACK, |p| p.control),
+            knob_off: crate::widgets::surface::PlatformStyle::from_theme(theme)
+                .map_or(SWITCH_KNOB_OFF, |p| p.muted),
         }
     }
 }
@@ -276,7 +282,7 @@ fn draw_switch(
     row_bg: Option<Color>,
     pal: &Palette,
 ) {
-    let track = if on { pal.switch_on } else { SWITCH_OFF_TRACK };
+    let track = if on { pal.switch_on } else { pal.switch_off };
     let cap_style = Style::default()
         .fg(track)
         .bg(row_bg.unwrap_or(Color::Reset));
@@ -287,7 +293,7 @@ fn draw_switch(
     let (knob_i, knob_fg) = if on {
         (2, NAME_FG)
     } else {
-        (1, SWITCH_KNOB_OFF)
+        (1, pal.knob_off)
     };
     let knob_style = Style::default().fg(knob_fg).bg(track);
     buf.set_string(sw_x + knob_i, y, SWITCH_CAP_L.to_string(), knob_style);
@@ -806,7 +812,14 @@ impl ExtensionsPanel {
                 height: 1,
             };
             self.last_search_area = box_rect;
-            buf.set_style(box_rect, Style::default().bg(pal.search_bg));
+            if !crate::widgets::surface::paint_platform_input(
+                buf,
+                box_rect,
+                cx.theme,
+                cx.focused,
+            ) {
+                buf.set_style(box_rect, Style::default().bg(pal.search_bg));
+            }
             let x = put_clipped(
                 buf,
                 box_rect.x + 1,
@@ -928,7 +941,10 @@ impl ExtensionsPanel {
                     y,
                     right,
                     label,
-                    Style::default().fg(DESC_FG).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(crate::widgets::surface::PlatformStyle::from_theme(cx.theme)
+                            .map_or(DESC_FG, |p| p.accent))
+                        .add_modifier(Modifier::BOLD),
                 );
                 prev_group = Some(item.group_rank());
                 y += 1;
@@ -968,9 +984,12 @@ impl ExtensionsPanel {
                 }
             }
 
-            let name_fg = if item.enabled { NAME_FG } else { DESC_FG };
+            let platform = crate::widgets::surface::PlatformStyle::from_theme(cx.theme);
+            let text_fg = platform.map_or(NAME_FG, |p| p.text);
+            let muted_fg = platform.map_or(DESC_FG, |p| p.muted);
+            let name_fg = if item.enabled { text_fg } else { muted_fg };
             let mut name_style = Style::default().fg(name_fg).add_modifier(Modifier::BOLD);
-            let mut desc_style = Style::default().fg(DESC_FG);
+            let mut desc_style = Style::default().fg(muted_fg);
             if !compact {
                 desc_style = desc_style.add_modifier(Modifier::ITALIC);
             }

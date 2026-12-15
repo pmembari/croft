@@ -46,25 +46,11 @@
 # which is what its publish job and its cosign identity key on.
 name: publish crate
 
+# Automatic GitHub Actions are temporarily paused at the owner's request.
+# Retained as manual-only workflows for future restoration.
 on:
-  push:
-    branches:
-      - main
-  # Finish uploading to crates.io automatically once a dispatched release.yml
-  # run publishes the GitHub release, regardless of how long runners queued.
-  workflow_run:
-    workflows:
-      - release
-    types:
-      - completed
   workflow_dispatch:
-    inputs:
-      force:
-        description: "Publish main's head now, regardless of the cadence"
-        type: boolean
-        default: false
 
-# Read at the top level; the publish job alone takes what it needs.
 permissions:
   contents: read
 

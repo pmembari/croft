@@ -1513,6 +1513,19 @@ mod tests {
         assert_eq!(graphite.accent_rgb(), (0x37, 0x94, 0xff));
     }
 
+    #[test]
+    fn platform_palette_matches_tui_platform_shared_tokens() {
+        let p = Theme::from_id("platform");
+        assert_eq!(p.id(), "platform");
+        assert_eq!(p.editor_bg_rgb(), (0x10, 0x15, 0x1c));
+        let surface = p.surfaces().expect("platform has native pane surfaces");
+        assert_eq!(surface.chrome, (0x17, 0x1d, 0x25));
+        assert_eq!(surface.raised, (0x24, 0x30, 0x3c));
+        assert_eq!(surface.hairline, (0x33, 0x41, 0x55));
+        assert_eq!(p.accent_rgb(), (0x5e, 0xea, 0xd4));
+        assert_eq!(p.selection_rgb(), (0x24, 0x4b, 0x4b));
+    }
+
     fn high_contrast_pair() -> [Theme; 2] {
         [Theme::from_id("hc-black"), Theme::from_id("hc-light")]
     }

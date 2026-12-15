@@ -833,10 +833,10 @@ impl Prefs {
         // Opt-in runtime preview without overwriting the user's saved theme.
         // Works inside Kitty directly: CROFT_UI_STYLE=graphite croft .
         // No Node process, browser tab or listening port is involved.
-        if std::env::var("CROFT_UI_STYLE").ok().as_deref() == Some("graphite") {
-            Theme::from_id("graphite")
-        } else {
-            Theme::from_id(&self.theme)
+        match std::env::var("CROFT_UI_STYLE").ok().as_deref() {
+            Some("graphite") => Theme::from_id("graphite"),
+            Some("platform") => Theme::from_id("platform"),
+            _ => Theme::from_id(&self.theme),
         }
     }
 

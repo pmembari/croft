@@ -15,15 +15,11 @@ name: macOS
 # result for the commit, which replaces its earlier one and reads as passing,
 # so a failure would disappear from the pull request. Here nothing else runs.
 
+# Automatic GitHub Actions are temporarily paused at the owner's request.
+# Retained as manual-only workflows for future restoration.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    # GitHub's default three, plus `labeled` so that adding `refactor` to an
-    # open pull request starts the check without waiting for another push.
-    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
 
-# The job only reads the checkout.
 permissions:
   contents: read
 
