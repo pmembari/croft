@@ -1173,12 +1173,17 @@ impl EditorTabs {
             right,
             left_is_git_head,
             right_is_unsaved,
+            true, // fresh open: a clean plain tab of the path is reused
         )
     }
 
     /// [`Self::open_head_diff_with_text`] with the working side already read
     /// and decoded, for a file that isn't UTF-8 (#1242). `right_is_unsaved`
     /// says `right_text` is the open tab's unsaved buffer, not the disk.
+    /// `reuse_plain_tab` decides the fate of a clean plain tab already
+    /// showing `right`: true replaces it with the diff (the fresh-open
+    /// contract), false leaves it alone and opens the diff beside it.
+    #[allow(clippy::too_many_arguments)] // the diff's whole open contract; callers pass it whole
     pub fn open_head_diff_with_texts(
         &mut self,
         left_label: PathBuf,
@@ -1187,6 +1192,7 @@ impl EditorTabs {
         right: &Path,
         left_is_git_head: bool,
         right_is_unsaved: bool,
+        reuse_plain_tab: bool,
     ) -> Result<()> {
         let left_lines: Vec<String> = left_text.lines().map(str::to_string).collect();
         let right_lines: Vec<String> = right_text.lines().map(str::to_string).collect();
@@ -1221,10 +1227,17 @@ impl EditorTabs {
         // user clicks through the change list — unless it holds unsaved
         // edits, which replacing wholesale would silently destroy. A diff
         // tab of the path comes first: with the file's own tab dirty, it
-        // is the only one to reuse (#1572).
+        // is the only one to reuse (#1572). With `reuse_plain_tab` off the
+        // file's own tab is left alone and the diff opens beside it — the
+        // Source Control flip wants the two views to coexist.
+        let plain = if reuse_plain_tab {
+            self.find_tab_with_path(right)
+        } else {
+            None
+        };
         if let Some(idx) = self
             .find_tab_matching(right, |e| e.diff.is_some())
-            .or_else(|| self.find_tab_with_path(right))
+            .or(plain)
             && !self.editors[idx].dirty
         {
             self.replace_tab(idx, e);
@@ -1345,6 +1358,31 @@ impl EditorTabs {
         e.preview = false;
         e.path = Some(label);
         e.pr_review = Some(view);
+        if self.is_blank_initial() {
+            self.replace_tab(self.active, e);
+            return;
+        }
+        let pos = self.active + 1;
+        self.editors.insert(pos, e);
+        self.editors[self.active].focused = false;
+        self.active = pos;
+    }
+
+    /// Open a commit's rendered patch in a tab labelled `commit <short>`,
+    /// or re-select the tab already showing that commit: the COMMITS
+    /// graph's click-through, one tab per commit.
+    pub fn open_commit_patch(&mut self, view: crate::widgets::commit_patch::CommitPatchView) {
+        let label = PathBuf::from(format!("commit {}", view.short));
+        if let Some(idx) = self.find_tab_with_path(&label) {
+            self.editors[idx].commit_patch = Some(view);
+            self.select(idx);
+            return;
+        }
+        let mut e = Editor::new();
+        e.focused = self.editors[self.active].focused;
+        e.preview = false;
+        e.path = Some(label);
+        e.commit_patch = Some(view);
         if self.is_blank_initial() {
             self.replace_tab(self.active, e);
             return;

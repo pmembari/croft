@@ -11,7 +11,14 @@ Per platform:
 * **Termux/Android** — `Ctrl` is the command modifier: every `Cmd` chord works with `Ctrl`.
 
 * **Touch, no hardware keyboard** — tap the editor, terminal, or Search input to raise the on-screen keyboard, then tap its one-shot `ctrl` / `alt` keys before a letter (`ctrl` then `p` opens Quick Open). `⌄` dismisses it.
+### Keyboard layouts
 
+Chords are matched by the **physical key**, so a `Ctrl`, `Alt` or `Cmd` chord works whatever layout is active: `Ctrl+C` typed on a Russian layout arrives as `Ctrl+с`, and croft copies anyway. A letter typed **without** a modifier is never rewritten — `с` types `с`, which is the whole point of having the layout — so nothing about typing in another language changes.
+
+* Needs a terminal that reports the modifier: **kitty, Ghostty, WezTerm, foot, Alacritty**. xterm, and the VTE-based ones (GNOME Terminal, Tilix) unless their kitty-keyboard-protocol support is enabled, report `Ctrl+с` as a bare `с`, with no `Ctrl` at all — indistinguishable from typing, and no application can recover the chord. `croft keys` prints what your terminal sends for any key.
+* Bound chords follow the same rule: `"key": "ctrl+shift+p"` fires when the layout spells `p` as `з`, and the Keyboard Shortcuts editor records the physical chord.
+* The letters croft knows are the Russian layout's; they come from the system's own XKB data (`scripts/gen_key_layout.py`), so another layout is rows away. Ask on the issue if yours is missing.
+* ASCII-level differences are deliberately **not** guessed: AZERTY puts `q` where QWERTY puts `a`, and rewriting ASCII chords without knowing the active layout would break them for everyone else.
 ## Global
 
 | Keys | Action |
@@ -490,10 +497,10 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | Click ✓ Commit | Same as `Enter` |
 | `Tab` / `Shift`+`Tab` | Step between Source Control's REPOSITORIES (shown while several open folders are repositories), message box, change list and COMMITS, in that order (an empty change list is skipped). In REPOSITORIES: `Up` / `Down` and `Home` / `End` move, `Enter` or `Space` shows that repository, as a click on its row does. In COMMITS: `Up` / `Down`, `Home` / `End` and `PageUp` / `PageDown` pick a commit, `Enter` opens its changes, `Left` / `Right` collapse and expand the section. `R` in REPOSITORIES, the change list or COMMITS refreshes (Command Palette "Git: Refresh") |
 | `Tab` / `Shift`+`Tab` in a folder with no repository | Step between the card's buttons (Initialize Repository, or one Open per repository found in a subfolder) and REPOSITORIES; `Up` / `Down` move between the buttons too. `Enter` or `Space` presses the one with the keys, `R` refreshes. Command Palette "Git: Initialize Repository" is the card's Initialize |
-| `Tab`, or `Down` on the message's last line | Move to the change list: `Up` / `Down` select, `Enter` opens the diff, `Space` or `S` stages, `U` unstages, `Backspace`, `Delete` or `D` discards (confirms first), `Tab` returns |
+| `Tab`, or `Down` on the message's last line | Move to the change list: `Up` / `Down` select, `Enter` opens the diff (a repeat `Enter` flips between the diff and the file), `Space` or `S` stages, `U` unstages, `Backspace`, `Delete` or `D` discards (confirms first), `Tab` returns |
 | Command Palette "Git: Commit" / "Git: Push" / "Git: Pull" / "Git: Sync" / "Git: Checkout to…" / "Git: Stash" | The Commit button's and the menus' actions, each bindable in `keybindings.json` |
 | Command Palette "Git: Open Changes" / "Git: Stage Changes" / "Git: Unstage Changes" / "Git: Discard Changes" | Open the diff of, stage, unstage or discard (confirms first) the open file, or a diff tab's file. In the change list they act on the selected row and their keys are the list's own `Enter`, `S`, `U` and `D`. A file with changes in both sections unstages its staged part and stages, opens or discards its unstaged part |
-| Click a change row | Open that file's diff against HEAD in a read-only editor tab, reused on the next click. With unsaved edits, hunk actions ask for a save first |
+| Click a change row | Open that file's diff against HEAD in a read-only editor tab. A repeat click on the same row flips between that diff and the file's own editable tab: both tabs stay open and later clicks switch between them — `Enter` in the list flips the same pair, while Command Palette "Git: Open Changes" always opens the diff. With unsaved edits, hunk actions ask for a save first |
 | `S` in a diff tab | Stage the change hunk under the cursor (click a row or `F7` to pick it), or only the selected lines when a selection spans rows |
 | `U` in a diff tab | Unstage the change hunk under the cursor, or only the selected lines when a selection spans rows |
 | `R` in a diff tab | Revert the change hunk under the cursor after a `Y`/`N` confirm |

@@ -711,6 +711,11 @@ impl App {
     #[inline(never)]
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
         let _turn = crate::proc::UiTurn::enter();
+        // A chord typed on a non-English layout arrives as that layout's letter
+        // (`Ctrl+C` as `Ctrl+с`); the app matches the physical key, and this is
+        // the one place every key enters it, so no dispatch path sees the raw
+        // chord. Only modified keys change — see `crate::key_layout`.
+        let key = crate::key_layout::physical_chord(key);
         let key = if self.legacy_ctrl_punct {
             legacy_ctrl_punct(key)
         } else {
@@ -882,6 +887,36 @@ impl App {
         self.hover.popup = None;
         self.hover.diagnostic = None;
         self.hover.request_id = None;
+        // The hunk peek is a glance too: any key retires it, and the key
+        // then means what it meant without the peek — except its own plain
+        // arrows, which read the peek while it is open: Up/Down carry the
+        // body between hunks as the wheel does, Left/Right slide long rows
+        // sideways. Everything else, modified arrows included, retires the
+        // peek first and keeps its old meaning.
+        if let Some(peek) = self.hunk_peek.as_mut()
+            && key.modifiers.is_empty()
+        {
+            match key.code {
+                KeyCode::Up => {
+                    peek.scroll_by(-1);
+                    return Ok(());
+                }
+                KeyCode::Down => {
+                    peek.scroll_by(1);
+                    return Ok(());
+                }
+                KeyCode::Left => {
+                    peek.hscroll_by(-1);
+                    return Ok(());
+                }
+                KeyCode::Right => {
+                    peek.hscroll_by(1);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.hunk_peek = None;
         // `Cmd+K` leader: if armed, this keystroke is the second half of a
         // `Cmd+K`-prefixed chord, as in VS Code. A key that only goes down,
         // a modifier on its way to `Shift+X` (the kitty protocol reports

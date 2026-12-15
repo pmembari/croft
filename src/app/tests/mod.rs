@@ -1037,6 +1037,33 @@ fn app_with_change_bars() -> (App, tempfile::TempDir) {
     (app, tmp)
 }
 
+/// `value_1`..`value_30` committed, then lines 3, 15 and 28 changed: the
+/// changes sit a screen apart, so a peek has to fold long quiet runs between
+/// them and carries more rows than its body shows.
+fn app_with_distant_change_bars() -> (App, tempfile::TempDir) {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("v.txt");
+    let body: String = (1..=30).map(|i| format!("value_{i}\n")).collect();
+    std::fs::write(&f, &body).unwrap();
+    git_ok(root, &["add", "v.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "values"]);
+    let edited: String = (1..=30)
+        .map(|i| match i {
+            3 => String::from("value_THREE\n"),
+            15 => String::from("value_FIFTEEN\n"),
+            28 => String::from("value_TWENTY_EIGHT\n"),
+            _ => format!("value_{i}\n"),
+        })
+        .collect();
+    std::fs::write(&f, edited).unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    (app, tmp)
+}
+
 /// Drain the network git operation in flight until it lands.
 fn wait_for_git_net(app: &mut App) {
     crate::test_budget::await_spawned(
@@ -1666,6 +1693,7 @@ fn local_test_spawn(cfg: &crate::pair::PairConfig) -> anyhow::Result<crate::pair
         task: None,
         provider: crate::pair::Provider::Local {
             base_url: String::from("http://127.0.0.1:9"),
+            context: None,
         },
     })
 }
@@ -3151,6 +3179,12 @@ fn encoded_repo(name: &str, head: &[u8], added: &[u8]) -> (tempfile::TempDir, st
 
 const LATIN1_HEAD: &[u8] = b"name;city\nM\xfcller;K\xf6ln\nJos\xe9;M\xe1laga\n";
 const LATIN1_ADDED: &[u8] = b"Zo\xeb;Z\xfcrich\n";
+
+/// The same rows in CP866, the DOS Cyrillic code page: "Город;Москва" and
+/// "Привет;мир". А-П sit at 0x80..0x8F, а-п at 0xA0..0xAF, р-я at
+/// 0xE0..0xEF — 0xB0..0xDF are the box-drawing chars.
+const CP866_HEAD: &[u8] = b"name;city\n\x83\xae\xe0\xae\xa4;\x8c\xae\xe1\xaa\xa2\xa0\n";
+const CP866_ADDED: &[u8] = b"\x8f\xe0\xa8\xa2\xa5\xe2;\xac\xa8\xe0\n";
 
 /// #910: `tax.py` open with an unsaved function, rewritten on disk behind
 /// it (a `git checkout`, a restore, an agent), and the sweep that notices.

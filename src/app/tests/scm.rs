@@ -257,6 +257,169 @@ fn scm_two_hunk_app() -> (tempfile::TempDir, App) {
     (tmp, app)
 }
 
+/// A repeat press on a change row flips its two views: the first click opens
+/// the HEAD diff, the second opens the file's own editable tab beside it,
+/// and every press after that switches between the two open tabs — the
+/// row never stacks a third view of itself.
+#[test]
+fn clicking_the_same_source_control_row_flips_between_the_diff_and_the_file() {
+    let (tmp, f) = repo_with_seed("a = 1\n");
+    std::fs::write(&f, "a = 2\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::SourceControl);
+    assert!(wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "seed.txt")
+    }));
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "seed.txt")
+        .unwrap();
+    draw(&mut app, 120, 40);
+    let list = app.source_control.last_list_area;
+    let row = (list.y..list.y + list.height)
+        .find(|y| app.source_control.entry_at_y(*y) == Some(idx))
+        .expect("the seed.txt row renders");
+    let col = list.x + 4;
+
+    left_click(&mut app, col, row);
+    assert!(
+        app.editor.diff.is_some(),
+        "the first click opens the HEAD diff"
+    );
+    assert_eq!(app.editor.tab_count(), 1, "one view so far");
+
+    left_click(&mut app, col, row);
+    assert!(
+        app.editor.diff.is_none(),
+        "the repeat press flips to the editable file"
+    );
+    assert_eq!(
+        app.editor.path.as_deref(),
+        Some(f.as_path()),
+        "the file's own tab is the active view"
+    );
+    assert_eq!(
+        app.editor.tab_count(),
+        2,
+        "the diff tab stays open beside the file"
+    );
+    assert_eq!(diff_tab_count(&app), 1, "still one diff tab");
+
+    left_click(&mut app, col, row);
+    assert!(
+        app.editor.diff.is_some(),
+        "the next press switches back to the diff tab"
+    );
+    assert_eq!(app.editor.tab_count(), 2, "switching selects, never stacks");
+
+    left_click(&mut app, col, row);
+    assert!(
+        app.editor.diff.is_none(),
+        "and the press after that is back on the file"
+    );
+    assert_eq!(app.editor.tab_count(), 2);
+}
+
+/// Enter in the change list is the keyboard's press on the row and flips
+/// the same pair: the first Enter opens the diff, the next opens the
+/// file's tab, later ones switch between the two. Opening moves focus to
+/// the editor, so the test walks it back to the list between presses.
+#[test]
+fn enter_in_the_source_control_list_flips_between_the_diff_and_the_file() {
+    let (tmp, f) = repo_with_seed("a = 1\n");
+    std::fs::write(&f, "a = 2\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::SourceControl);
+    assert!(wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "seed.txt")
+    }));
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "seed.txt")
+        .unwrap();
+    let flip_enter = |app: &mut App| {
+        app.focus_pane(Pane::Tree);
+        app.source_control.keys = KeyStop::List;
+        app.source_control.selected_change = Some(idx);
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+    };
+    flip_enter(&mut app);
+    assert!(app.editor.diff.is_some(), "Enter opens the HEAD diff");
+    assert_eq!(app.editor.tab_count(), 1);
+    flip_enter(&mut app);
+    assert!(
+        app.editor.diff.is_none(),
+        "the repeat Enter flips to the editable file"
+    );
+    assert_eq!(app.editor.path.as_deref(), Some(f.as_path()));
+    assert_eq!(app.editor.tab_count(), 2, "both tabs are open");
+    flip_enter(&mut app);
+    assert!(
+        app.editor.diff.is_some(),
+        "and Enter switches back to the open diff tab"
+    );
+    assert_eq!(app.editor.tab_count(), 2, "switching selects, never stacks");
+}
+
+/// Flipping back to the diff of a file with unsaved edits rebuilds the
+/// view from the buffer — the same guarantee a fresh open gives (#1572),
+/// now holding across the flip: the diff tab is replaced in place, still
+/// the only diff tab, and the file's tab keeps its edits.
+#[test]
+fn flipping_back_to_a_dirty_file_s_diff_rebuilds_the_view_from_the_buffer() {
+    let (_tmp, f, mut app, idx) = scm_app_with_an_unsaved_modified_file();
+    app.open_source_control_entry(idx);
+    assert!(app.editor.diff.is_some(), "the press opens the diff");
+    assert_eq!(
+        app.editor.tab_count(),
+        2,
+        "the dirty file tab was not replaced"
+    );
+    app.open_source_control_entry(idx);
+    assert!(
+        app.editor.diff.is_none(),
+        "the repeat press flips to the dirty file tab"
+    );
+    assert!(
+        app.editor.dirty,
+        "flipping to the tab keeps its unsaved edits"
+    );
+    type_keys(&mut app, "X");
+    let buffer_line = app.editor.lines[0].clone();
+    app.open_source_control_entry(idx);
+    assert!(app.editor.diff.is_some(), "flipping back lands on the diff");
+    assert_eq!(
+        diff_tab_count(&app),
+        1,
+        "the flip replaces the diff tab, never stacks"
+    );
+    let diff = app.editor.diff.as_ref().expect("the diff view is open");
+    assert!(
+        diff.right_is_unsaved,
+        "the rebuilt view still reads the buffer, not disk"
+    );
+    assert_eq!(
+        diff.right_lines,
+        vec![buffer_line],
+        "the rebuilt diff shows the newest buffer text"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "a = 2\n",
+        "the disk is untouched"
+    );
+}
+
 /// #965: in an SCM diff, `s` stages only the first visible hunk (when no caret)
 /// or the hunk under the caret, committing from the commit box commits only
 /// that staged hunk, and `u` unstages only the hunk under the caret.
@@ -3851,10 +4014,26 @@ fn clicking_a_commit_graph_row_opens_the_commit_patch_tab() {
         Some(Path::new(&format!("commit {short}"))),
         "the active tab must be the clicked commit's patch"
     );
-    let body = app.editor.lines.join("\n");
+    let view = app
+        .editor
+        .commit_patch
+        .as_ref()
+        .unwrap_or_else(|| panic!("the rendered patch view did not open: {}", app.status));
     assert!(
-        body.contains("first commit") && body.contains("diff --git"),
-        "the patch tab must carry the commit message and its diff"
+        view.header.join("\n").contains("first commit"),
+        "the patch tab must carry the commit message; header: {:?}",
+        view.header
+    );
+    assert_eq!(view.files.len(), 1, "the commit touched one file");
+    assert_eq!(
+        view.files[0].path, "a.txt",
+        "the file is named, not quoted at us"
+    );
+    assert_eq!(view.files[0].added, 1, "its counts come off the hunks");
+    assert!(
+        view.rows
+            .contains(&crate::widgets::commit_patch::PatchRow::Rule),
+        "the file sits under a rule"
     );
 }
 
@@ -4948,7 +5127,8 @@ fn a_staged_view_reruns_when_a_status_refresh_lands_unchanged() {
     );
     std::fs::write(&f, "alpha\nbeta\n").unwrap();
     git_ok(&root, &["add", "seed.txt"]);
-    let raw = crate::git::diff_staged(&root).unwrap();
+    // The fixtures here are UTF-8; `App` decodes a real patch per file.
+    let raw = String::from_utf8(crate::git::diff_staged(&root).unwrap()).unwrap();
     app.editor
         .open_git_diff_side_by_side(std::path::Path::new("git diff --staged"), &raw)
         .unwrap();
@@ -5207,7 +5387,7 @@ fn scrubbing_steps_through_history_reuses_views_and_renders_git_marks() {
     assert_eq!(view.lines, vec!["v1", "v2", "v3"]);
     assert_eq!(
         view.git_mark_at(2),
-        Some(crate::widgets::editor::GitMark::Added)
+        Some(crate::widgets::editor::GitMark::Added { staged: false })
     );
     assert_eq!(view.git_mark_at(1), None, "unchanged in that commit");
 
@@ -5217,7 +5397,7 @@ fn scrubbing_steps_through_history_reuses_views_and_renders_git_marks() {
     assert_eq!(view.lines, vec!["v1", "v2"]);
     assert_eq!(
         view.git_mark_at(1),
-        Some(crate::widgets::editor::GitMark::Added)
+        Some(crate::widgets::editor::GitMark::Added { staged: false })
     );
 
     // Stepping back to HEAD reuses its finished view immediately.
@@ -5239,7 +5419,7 @@ fn scrubbing_steps_through_history_reuses_views_and_renders_git_marks() {
     assert_eq!(view.lines, vec!["v1"]);
     assert_eq!(
         view.git_mark_at(0),
-        Some(crate::widgets::editor::GitMark::Added),
+        Some(crate::widgets::editor::GitMark::Added { staged: false }),
         "a root commit adds every line"
     );
     let screen = draw_screen(&mut app, 120, 30);
@@ -5326,7 +5506,7 @@ fn scrubbing_follows_renames_names_old_path_and_marks_unborn_files() {
     assert_eq!(view.lines, lines_of(texts[1]), "v2 shows old.py's text");
     assert_eq!(
         view.git_mark_at(4),
-        Some(crate::widgets::editor::GitMark::Added),
+        Some(crate::widgets::editor::GitMark::Added { staged: false }),
         "v2's own change is marked against v1 in old.py"
     );
     assert_eq!(view.git_mark_at(0), None);
@@ -6620,10 +6800,10 @@ fn revert_file_restores_disk_text_supports_undo_and_handles_clean_or_untitled() 
 }
 
 /// Non-UTF-8 Source Control diffs decode via the open tab's encoding
-/// (Windows-1252) or BOM when closed (UTF-16), and refuse hunk staging so
-/// UTF-8 patch bytes never corrupt non-UTF-8 blobs.
+/// (Windows-1252) or BOM when closed (UTF-16); a legacy-encoded file stages
+/// hunks through the file's own encoding, never as UTF-8 bytes (#1242).
 #[test]
-fn non_utf8_source_control_diffs_decode_and_refuse_hunk_staging() {
+fn non_utf8_source_control_diffs_decode_and_stage_hunks_in_their_encoding() {
     let (tmp, f) = encoded_repo("latin1.txt", LATIN1_HEAD, LATIN1_ADDED);
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open_pinned(&f).unwrap();
@@ -6660,10 +6840,10 @@ fn non_utf8_source_control_diffs_decode_and_refuse_hunk_staging() {
         .count();
     assert_eq!(changed, 1, "only the added line differs");
     app.stage_hunk_at_caret();
-    assert!(app.status.contains("windows-1252"), "{}", app.status);
+    assert!(app.status.contains("Staged hunk"), "{}", app.status);
     assert_eq!(
         git_stdout_untrimmed(tmp.path(), &["diff", "--cached", "--name-only"]),
-        ""
+        "latin1.txt\n"
     );
 
     let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
@@ -6924,6 +7104,1424 @@ fn branch_picker_filters_remote_heads_tracks_picked_remote_and_handles_slash_rem
     assert_eq!(git_ok(&clone, &["branch", "--show-current"]), "main");
 }
 
+/// CP866 (DOS Cyrillic) diffs the same way: the tab's picked encoding
+/// decodes both sides, and the diff carries it for its own re-decodes.
+#[test]
+fn a_cp866_file_opens_its_source_control_diff() {
+    let (tmp, f) = encoded_repo("cp866.txt", CP866_HEAD, CP866_ADDED);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.editor
+        .reopen_with_encoding(encoding_rs::IBM866)
+        .unwrap();
+    wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "cp866.txt")
+    });
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "cp866.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+    let diff = app
+        .editor
+        .diff
+        .as_ref()
+        .unwrap_or_else(|| panic!("no diff opened: {}", app.status));
+    assert_eq!(diff.left_lines[1], "Город;Москва");
+    assert_eq!(
+        diff.right_lines.last().map(String::as_str),
+        Some("Привет;мир")
+    );
+    assert_eq!(diff.text_encoding, encoding_rs::IBM866);
+    let changed = diff
+        .rows
+        .iter()
+        .filter(|r| !matches!(r, crate::diff::DiffRow::Equal { .. }))
+        .count();
+    assert_eq!(changed, 1, "only the added line differs");
+}
+
+/// A commit's own diff — the TIMELINE row and the inline blame's `Open Commit
+/// for Line` both land in this view — reads a CP866 file in CP866. `git show`
+/// prints the file's bytes inside the patch, so reading the patch as UTF-8
+/// turned its Cyrillic lines into replacement characters.
+#[test]
+fn a_commit_diff_of_a_cp866_file_reads_in_cp866() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("menu.rc");
+    std::fs::write(&f, CP866_HEAD).unwrap();
+    git_ok(root, &["add", "menu.rc"]);
+    git_ok(root, &["commit", "-qm", "names"]);
+    std::fs::write(&f, [CP866_HEAD, CP866_ADDED].concat()).unwrap();
+    git_ok(root, &["add", "menu.rc"]);
+    git_ok(root, &["commit", "-qm", "greeting"]);
+    let hash = git_stdout(root, &["rev-parse", "HEAD"]);
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.editor
+        .reopen_with_encoding(encoding_rs::IBM866)
+        .unwrap();
+    app.open_timeline_diff(f.clone(), hash.clone());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "the commit's diff to open",
+        || {
+            app.drain_git_view();
+            app.editor.diff.is_some()
+        },
+    );
+    let diff = app
+        .editor
+        .diff
+        .as_ref()
+        .unwrap_or_else(|| panic!("no diff opened: {}", app.status));
+    let left: Vec<&str> = diff.left_lines.iter().map(String::as_str).collect();
+    let right: Vec<&str> = diff.right_lines.iter().map(String::as_str).collect();
+    assert_eq!(
+        diff.text_encoding,
+        encoding_rs::IBM866,
+        "the view knows what it decoded"
+    );
+    assert!(right.contains(&"Привет;мир"), "the added row: {right:?}");
+    assert!(
+        left.contains(&"Город;Москва") && right.contains(&"Город;Москва"),
+        "the unchanged row either side: {left:?} / {right:?}"
+    );
+    assert!(
+        !left
+            .iter()
+            .chain(right.iter())
+            .any(|l| l.contains('\u{fffd}')),
+        "no replacement characters survived: {left:?} / {right:?}"
+    );
+}
+/// A CP866 file scrubs through its history as its own text. The scrubber read
+/// each commit's blob as UTF-8, and a blob that would not read was a version
+/// the commit never had — so the slider showed "did not exist at this commit"
+/// over a file that had been there all along, and **Open here** and **Diff to
+/// working tree** had nothing to open.
+#[test]
+fn a_scrubbed_cp866_file_shows_its_text_rather_than_a_missing_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git_init_with_identity(root);
+    let f = root.join("menu.rc");
+    std::fs::write(&f, CP866_HEAD).unwrap();
+    git_ok(root, &["add", "menu.rc"]);
+    git_ok(root, &["commit", "-q", "-m", "names"]);
+    std::fs::write(&f, [CP866_HEAD, CP866_ADDED].concat()).unwrap();
+    git_ok(root, &["commit", "-q", "-am", "greeting"]);
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.editor
+        .reopen_with_encoding(encoding_rs::IBM866)
+        .unwrap();
+    let rows = vec!["name;city", "Город;Москва", "Привет;мир"];
+    app.scrub_history();
+    assert!(app.handle_scrubber_key(KeyCode::Left), "to HEAD");
+    settle_scrub_view(&mut app);
+    let view = app
+        .scrub
+        .view
+        .as_ref()
+        .unwrap_or_else(|| panic!("no historical view at HEAD: {}", app.status));
+    assert_eq!(view.lines, rows, "the commit's text, decoded");
+    // **Open here** (#371) takes the same read through `scrubbed_file`.
+    app.scrub_open_here();
+    assert_eq!(
+        app.editor.lines, rows,
+        "the opened tab holds the version, not a note: {}",
+        app.status
+    );
+}
+/// A deleted CP866 file still shows what was deleted. The deletion view read
+/// the HEAD blob as UTF-8, so clicking such a file's row in Source Control
+/// answered "git show HEAD failed: menu.rc at HEAD is not UTF-8" and opened
+/// nothing at all.
+#[test]
+fn a_deleted_cp866_file_opens_its_deletion_view_in_cp866() {
+    use crate::git::{ChangeEntry, ChangeKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git_init_with_identity(root);
+    // A deleted file has no open tab to ask, so its encoding is the one
+    // opening it would have picked: here, the project's declared one.
+    std::fs::write(
+        root.join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = cp866\n",
+    )
+    .unwrap();
+    let f = root.join("menu.rc");
+    std::fs::write(&f, CP866_HEAD).unwrap();
+    git_ok(root, &["add", ".editorconfig", "menu.rc"]);
+    git_ok(root, &["commit", "-q", "-m", "names"]);
+    std::fs::remove_file(&f).unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.source_control.entries = vec![ChangeEntry {
+        path: "menu.rc".into(),
+        kind: ChangeKind::Deleted,
+        ..Default::default()
+    }];
+    app.set_sidebar_view(SidebarView::SourceControl);
+    app.open_source_control_entry(0);
+    let diff = app
+        .editor
+        .diff
+        .as_ref()
+        .unwrap_or_else(|| panic!("the deletion's view did not open: {}", app.status));
+    assert_eq!(
+        diff.text_encoding,
+        encoding_rs::IBM866,
+        "the view knows what it decoded"
+    );
+    let rows: Vec<&str> = diff.left_lines.iter().map(String::as_str).collect();
+    assert!(rows.contains(&"Город;Москва"), "what was deleted: {rows:?}");
+    assert!(
+        !rows.iter().any(|l| l.contains('\u{fffd}')),
+        "no replacement characters survived: {rows:?}"
+    );
+}
+/// Clicking a commit in COMMITS opens its changes rendered — the tig /
+/// lazygit idiom in the hunk peek's colours. The patch behind the view still
+/// quotes the touched files' own bytes, so reading it in one encoding painted
+/// every Cyrillic line of a CP866 file with replacement characters, and put
+/// the file's name through the same grinder. It was the last commit view
+/// still reading patches its own way; the rendered rows must read decoded.
+#[test]
+fn a_commit_patch_of_a_cp866_file_reads_in_cp866() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git_init_with_identity(root);
+    std::fs::write(
+        root.join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = cp866\n",
+    )
+    .unwrap();
+    let f = root.join("menu.rc");
+    std::fs::write(&f, CP866_HEAD).unwrap();
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-qm", "names"]);
+    let hash = git_stdout(root, &["rev-parse", "HEAD"]);
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.open_commit_patch(&hash, "abc1234");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "the commit's patch to open",
+        || {
+            app.drain_git_view();
+            app.editor
+                .path
+                .as_ref()
+                .is_some_and(|p| p.to_string_lossy().starts_with("commit "))
+        },
+    );
+    let view = app
+        .editor
+        .commit_patch
+        .as_ref()
+        .unwrap_or_else(|| panic!("the rendered patch view did not open: {}", app.status));
+    let body = view
+        .files
+        .iter()
+        .flat_map(|f| f.body.iter())
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let menu = view
+        .files
+        .iter()
+        .find(|f| f.path == "menu.rc")
+        .unwrap_or_else(|| {
+            panic!(
+                "the CP866 file is not named in the view: {:?}",
+                view.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+            )
+        });
+    assert!(
+        menu.body
+            .iter()
+            .any(|l| l.kind == crate::widgets::hunk_peek::HunkLine::Added
+                && l.text.contains("Город;Москва")),
+        "the patch's added line, decoded: {body}"
+    );
+    assert!(
+        !body.contains('\u{fffd}') && !view.header.join("\n").contains('\u{fffd}'),
+        "no replacement characters survived: {body}"
+    );
+}
+
+/// The COMMITS click-through renders the whole commit like the hunk peek
+/// reads one hunk: every file named over a rule that separates it from the
+/// last, hunks wearing both sides' line numbers, counts on the name line.
+#[test]
+fn the_commit_patch_names_each_file_over_its_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git_init_with_identity(root);
+    std::fs::write(root.join("one.txt"), "alpha\nbeta\n").unwrap();
+    std::fs::write(root.join("two.txt"), "x\n").unwrap();
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-qm", "two files"]);
+    std::fs::write(root.join("one.txt"), "alpha\nBETA\ngamma\n").unwrap();
+    std::fs::write(root.join("two.txt"), "x\ny\n").unwrap();
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-qm", "edits both"]);
+    let hash = git_stdout(root, &["rev-parse", "HEAD"]);
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.open_commit_patch(&hash, "abc1234");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "the commit's patch to open",
+        || {
+            app.drain_git_view();
+            app.editor.commit_patch.is_some()
+        },
+    );
+    let view = app
+        .editor
+        .commit_patch
+        .as_ref()
+        .unwrap_or_else(|| panic!("the rendered patch view did not open: {}", app.status));
+    assert_eq!(view.files.len(), 2, "both touched files are in the view");
+    assert_eq!(view.files[0].path, "one.txt");
+    assert_eq!(view.files[1].path, "two.txt");
+    use crate::widgets::commit_patch::PatchRow;
+    let marks: Vec<PatchRow> = view
+        .rows
+        .iter()
+        .copied()
+        .filter(|r| matches!(r, PatchRow::FileName(_) | PatchRow::Rule))
+        .collect();
+    assert_eq!(
+        marks,
+        vec![
+            PatchRow::FileName(0),
+            PatchRow::Rule,
+            PatchRow::FileName(1),
+            PatchRow::Rule
+        ],
+        "each file's name sits over its rule, in file order"
+    );
+    let one = &view.files[0];
+    assert_eq!(
+        (one.added, one.removed),
+        (2, 1),
+        "the name line's counts come off the hunks"
+    );
+    let removed = one
+        .body
+        .iter()
+        .find(|l| l.kind == crate::widgets::hunk_peek::HunkLine::Removed)
+        .expect("the removed row");
+    assert_eq!(
+        (removed.old, removed.new, removed.text.as_str()),
+        (Some(1), None, "beta")
+    );
+}
+
+/// "View Staged Changes" opens `git diff --staged` for the whole repository,
+/// which quotes every staged file's own bytes. One UTF-8 reading of that patch
+/// filled a CP866 file's rows with replacement characters — and the same
+/// decoder backs "View Changes vs <branch>" and "vs previous commit".
+#[test]
+fn a_staged_diff_of_a_cp866_file_reads_in_cp866() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git_init_with_identity(root);
+    std::fs::write(
+        root.join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = cp866\n",
+    )
+    .unwrap();
+    let f = root.join("menu.rc");
+    std::fs::write(&f, CP866_HEAD).unwrap();
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-qm", "names"]);
+    std::fs::write(&f, [CP866_HEAD, CP866_ADDED].concat()).unwrap();
+    git_ok(root, &["add", "menu.rc"]);
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.view_staged_diff_source_control();
+    let diff = app
+        .editor
+        .diff
+        .as_ref()
+        .unwrap_or_else(|| panic!("no staged diff opened: {}", app.status));
+    let right: Vec<&str> = diff.right_lines.iter().map(String::as_str).collect();
+    assert!(right.contains(&"Привет;мир"), "the staged row: {right:?}");
+    assert!(
+        right.contains(&"Город;Москва"),
+        "the unchanged context either side: {right:?}"
+    );
+    assert!(
+        !right.iter().any(|l| l.contains('\u{fffd}')),
+        "no replacement characters survived: {right:?}"
+    );
+}
+/// View Stash (#1581) opens a stash's patch in a scratch tab — the same shape
+/// as a commit's patch, and the same trap: the patch quotes each stashed
+/// file's own bytes, so reading it as UTF-8 put replacement characters over
+/// every Cyrillic row the user had just stashed away.
+#[test]
+fn a_stash_patch_of_a_cp866_file_reads_in_cp866() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git_init_with_identity(root);
+    std::fs::write(
+        root.join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = cp866\n",
+    )
+    .unwrap();
+    let f = root.join("menu.rc");
+    std::fs::write(&f, CP866_HEAD).unwrap();
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-qm", "names"]);
+    std::fs::write(&f, [CP866_HEAD, CP866_ADDED].concat()).unwrap();
+    git_ok(root, &["stash", "push", "-u", "-m", "wip"]);
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.open_stash_patch(0);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "the stash's patch to open",
+        || {
+            app.drain_git_view();
+            app.editor
+                .path
+                .as_ref()
+                .is_some_and(|p| p.to_string_lossy().starts_with("stash@{"))
+        },
+    );
+    let text = app.editor.lines.join("\n");
+    assert!(text.contains("+Привет;мир"), "the stashed row: {text}");
+    assert!(
+        !text.contains('\u{fffd}'),
+        "no replacement characters survived: {text}"
+    );
+}
+/// A CP866 hunk stage: the patch must reach `git apply` in the file's own
+/// encoding so the index receives the added Cyrillic line as CP866 bytes —
+/// never as UTF-8 bytes dropped into a CP866 blob.
+#[test]
+fn a_hunk_of_a_cp866_file_stages_in_cp866() {
+    // HEAD is ASCII, so the hunk's context lines match byte-wise either way
+    // and the patch lands in the index; only the added Cyrillic line shows
+    // which encoding travelled.
+    let head = b"total=100\nsales=42\n";
+    let added = b"\xaa\xab\xa8\xa5\xad\xe2\x3d\x88\xa2\xa0\xad\n"; // "клиент=Иван" in CP866
+    let mut expected = head.to_vec();
+    expected.extend_from_slice(added);
+    let (tmp, f) = encoded_repo("cp866.txt", head, added);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.editor
+        .reopen_with_encoding(encoding_rs::IBM866)
+        .unwrap();
+    wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "cp866.txt")
+    });
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "cp866.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+    assert!(app.editor.diff.is_some(), "{}", app.status);
+    // Click the added line so the caret lands on the hunk.
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+    }
+    app.stage_hunk_at_caret();
+    let staged = std::process::Command::new("git")
+        .args(["show", ":0:cp866.txt"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap()
+        .stdout;
+    let hex = |b: &[u8]| {
+        b.iter()
+            .map(|x| format!("{x:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(
+        staged,
+        expected,
+        "the index must hold the hunk in CP866; status {:?}; index bytes: {}",
+        app.status,
+        hex(&staged)
+    );
+}
+
+/// The harder variant: a CP1252 file whose HEAD context lines are legacy
+/// bytes themselves. The re-encoded patch must match them exactly — an
+/// ASCII-only context would pass even if only the added lines were encoded.
+#[test]
+fn a_hunk_of_a_windows_1252_file_stages_in_windows_1252() {
+    let (tmp, f) = encoded_repo("latin1.txt", LATIN1_HEAD, LATIN1_ADDED);
+    let mut expected = LATIN1_HEAD.to_vec();
+    expected.extend_from_slice(LATIN1_ADDED);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.editor
+        .reopen_with_encoding(encoding_rs::WINDOWS_1252)
+        .unwrap();
+    wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "latin1.txt")
+    });
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "latin1.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 3, 0);
+    }
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, "Staged hunk in latin1.txt");
+    let staged = std::process::Command::new("git")
+        .args(["show", ":0:latin1.txt"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap()
+        .stdout;
+    assert_eq!(staged, expected, "the index must hold the hunk in CP1252");
+}
+
+/// Unstaging (`U`) reverses a CP866 hunk just as faithfully: the reverse
+/// patch travels in CP866 too, and the HEAD/index reads decode it, so the
+/// index falls back to exactly HEAD's bytes.
+#[test]
+fn a_hunk_of_a_cp866_file_unstages_in_cp866() {
+    let head = b"total=100\nsales=42\n";
+    let added = b"\xaa\xab\xa8\xa5\xad\xe2\x3d\x88\xa2\xa0\xad\n"; // "клиент=Иван"
+    let (tmp, f) = encoded_repo("cp866.txt", head, added);
+    git_succeeds(tmp.path(), &["add", "cp866.txt"]); // the whole file is staged
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.editor
+        .reopen_with_encoding(encoding_rs::IBM866)
+        .unwrap();
+    wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "cp866.txt")
+    });
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "cp866.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+    }
+    app.unstage_hunk_at_caret();
+    assert_eq!(app.status, "Unstaged hunk in cp866.txt");
+    let staged = std::process::Command::new("git")
+        .args(["show", ":0:cp866.txt"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap()
+        .stdout;
+    assert_eq!(staged, head, "the index must be back to HEAD's bytes");
+}
+
+/// Revert Hunk on a CP866 file restores the working tree in CP866: the
+/// reverse patch is fed to `git apply -R` in the file's own encoding, so it
+/// finds its context and the Cyrillic line disappears whole.
+#[test]
+fn a_hunk_of_a_cp866_file_reverts_in_cp866() {
+    let head = b"total=100\nsales=42\n";
+    let added = b"\xaa\xab\xa8\xa5\xad\xe2\x3d\x88\xa2\xa0\xad\n"; // "клиент=Иван"
+    let (tmp, f) = encoded_repo("cp866.txt", head, added);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.editor
+        .reopen_with_encoding(encoding_rs::IBM866)
+        .unwrap();
+    wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "cp866.txt")
+    });
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "cp866.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+    }
+    app.request_revert_hunk_at_caret();
+    assert!(app.pending_revert_hunk.is_some(), "{}", app.status);
+    app.confirm_pending_revert_hunk();
+    assert_eq!(app.status, "Reverted hunk in cp866.txt");
+    assert_eq!(std::fs::read(&f).unwrap(), head);
+}
+
+/// UTF-16 stays refused — the one encoding hunk actions genuinely cannot
+/// patch: `git apply` parses its patch's structural lines as plain bytes,
+/// and UTF-16 has a NUL in every ASCII unit, so no patch could address it.
+/// The index is left alone and the message names the whole-file route.
+#[test]
+fn hunk_actions_refuse_a_utf16_file_and_leave_the_index_alone() {
+    let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    let head = [&[0xff, 0xfe][..], &utf16("one\ntwo\n")].concat();
+    let (tmp, f) = encoded_repo("app.rc", &head, &utf16("three\n"));
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap(); // the BOM names UTF-16LE
+    assert_eq!(app.editor.encoding, encoding_rs::UTF_16LE);
+    wait_for_changes(&mut app, |a| {
+        a.source_control.entries.iter().any(|e| e.path == "app.rc")
+    });
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "app.rc")
+        .unwrap();
+    app.open_source_control_entry(idx);
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+    }
+    app.stage_hunk_at_caret();
+    let msg = app.status.to_lowercase();
+    assert!(
+        msg.contains("utf-16le") && msg.contains("stage the whole file"),
+        "the refusal must name the encoding and the whole-file route, got {:?}",
+        app.status
+    );
+    assert_eq!(
+        git_stdout_untrimmed(tmp.path(), &["diff", "--cached", "--name-only"]),
+        "",
+        "the refusal must leave the index alone"
+    );
+}
+
+/// A click on the git change bar opens the hunk peek over it: the file's
+/// change set, the mark's line, and — unstaged — the stage button armed. A
+/// second click on the same bar retires it.
+#[test]
+fn clicking_a_change_bar_opens_the_hunk_peek() {
+    let (mut app, _t) = app_with_change_bars();
+    draw(&mut app, 100, 30);
+    let bar_x = app.editor.last_inner.x + app.editor.last_gutter_width;
+    let y = app.editor.last_inner.y + 4; // line 5: value_5 -> value_FIVE
+    click_and_release(&mut app, bar_x, y);
+    let peek = app
+        .hunk_peek
+        .as_ref()
+        .expect("the bar click opened the peek");
+    assert_eq!(peek.line, 4);
+    assert_eq!(peek.path, app.editor.path.clone().unwrap());
+    let body: Vec<String> = peek.lines.iter().map(|l| l.text.clone()).collect();
+    assert!(body.contains(&"value_5".to_string()), "{body:?}");
+    assert!(body.contains(&"value_FIVE".to_string()), "{body:?}");
+    assert!(
+        body.contains(&"value_7".to_string()),
+        "context below, {body:?}"
+    );
+    assert!(
+        body.contains(&"value_9".to_string()),
+        "the wheel reaches the file's other changes, so they are in it: {body:?}"
+    );
+    assert!(
+        !body.contains(&"value_1".to_string()),
+        "rows before the first hunk stay out: {body:?}"
+    );
+    assert!(!peek.staged, "an unstaged hunk shows the + button");
+    assert!(peek.label.contains("line 5"), "{}", peek.label);
+    // A second click on the same bar retires it.
+    click_and_release(&mut app, bar_x, y);
+    assert!(
+        app.hunk_peek.is_none(),
+        "the same bar toggles the peek shut"
+    );
+}
+
+/// The peek's `+` stages exactly that hunk through the keyboard command's
+/// own machinery, then retires the peek — VS Code's staging behaviour.
+#[test]
+fn the_hunk_peek_stage_button_stages_that_hunk_and_retires_the_peek() {
+    let (mut app, t) = app_with_change_bars();
+    draw(&mut app, 100, 30);
+    let bar_x = app.editor.last_inner.x + app.editor.last_gutter_width;
+    let bar_y = app.editor.last_inner.y + 4;
+    click_and_release(&mut app, bar_x, bar_y);
+    assert!(app.hunk_peek.is_some(), "{}", app.status);
+    draw(&mut app, 100, 30); // paint the peek, so its buttons have cells
+    let stage = app.hunk_peek.as_ref().unwrap().btn_stage;
+    assert_eq!(stage.width, 1, "the + button was painted");
+    super::press(
+        &mut app,
+        crossterm::event::MouseButton::Left,
+        (stage.x, stage.y),
+    );
+    assert!(app.hunk_peek.is_none(), "staging retires the peek");
+    let staged = git_stdout(t.path(), &["diff", "--cached"]);
+    assert!(staged.contains("+value_FIVE"), "{staged}\n{}", app.status);
+    assert!(
+        !staged.contains("-value_9"),
+        "only the peeked hunk is staged: {staged}"
+    );
+}
+
+/// The peek's `↩` reverts on the spot: no confirm in the way, since the
+/// pointer is already on the button. The other change is left alone.
+#[test]
+fn the_hunk_peek_revert_button_restores_the_hunk_without_asking() {
+    let (mut app, t) = app_with_change_bars();
+    draw(&mut app, 100, 30);
+    let bar_x = app.editor.last_inner.x + app.editor.last_gutter_width;
+    let bar_y = app.editor.last_inner.y + 4;
+    click_and_release(&mut app, bar_x, bar_y);
+    assert!(app.hunk_peek.is_some(), "{}", app.status);
+    draw(&mut app, 100, 30);
+    let revert = app.hunk_peek.as_ref().unwrap().btn_revert;
+    assert_eq!(revert.width, 1, "the revert button was painted");
+    super::press(
+        &mut app,
+        crossterm::event::MouseButton::Left,
+        (revert.x, revert.y),
+    );
+    assert!(app.hunk_peek.is_none(), "the peek retires on the way out");
+    assert!(
+        app.pending_revert_hunk.is_none(),
+        "no confirm waits behind it: {}",
+        app.status
+    );
+    assert!(
+        app.status.contains("Reverted hunk in v.txt"),
+        "{}",
+        app.status
+    );
+    let disk = std::fs::read_to_string(t.path().join("v.txt")).unwrap();
+    assert!(
+        disk.contains("value_5\n") && !disk.contains("value_FIVE"),
+        "{disk}"
+    );
+    assert!(!disk.contains("value_9\n"), "the other hunk stays");
+}
+
+/// The peek is a glance: `✕`, a click anywhere outside (swallowed, so the
+/// caret never jumps under the closing click), and any key but its own
+/// arrows all retire it (the arrows are tested in
+/// `the_arrow_keys_navigate_the_open_hunk_peek`).
+#[test]
+fn the_hunk_peek_retires_on_close_click_outside_or_any_key() {
+    let (mut app, _t) = app_with_change_bars();
+    draw(&mut app, 100, 30);
+    let bar_x = app.editor.last_inner.x + app.editor.last_gutter_width;
+    let bar_y = app.editor.last_inner.y + 4;
+    click_and_release(&mut app, bar_x, bar_y);
+    draw(&mut app, 100, 30);
+    let close = app.hunk_peek.as_ref().unwrap().btn_close;
+    super::press(
+        &mut app,
+        crossterm::event::MouseButton::Left,
+        (close.x, close.y),
+    );
+    assert!(app.hunk_peek.is_none(), "the ✕ closes it");
+
+    click_and_release(&mut app, bar_x, bar_y);
+    assert!(app.hunk_peek.is_some());
+    let before = (app.editor.cursor_row, app.editor.cursor_col);
+    click_and_release(&mut app, bar_x, bar_y + 8);
+    assert!(app.hunk_peek.is_none(), "a click outside retires it");
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        before,
+        "the closing click is swallowed, not clicked through"
+    );
+
+    click_and_release(&mut app, bar_x, bar_y);
+    assert!(app.hunk_peek.is_some());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::empty()))
+        .unwrap();
+    assert!(app.hunk_peek.is_none(), "Esc retires it");
+}
+
+/// A long run of unchanged rows between two hunks folds into one marker
+/// saying what it stands for, and clicking a bar far down the file opens the
+/// body on that change rather than at the top of the change set.
+#[test]
+fn a_long_unchanged_run_folds_and_the_lower_bar_opens_scrolled_to_it() {
+    let (mut app, _t) = app_with_distant_change_bars();
+    draw(&mut app, 100, 30);
+    let bar_x = app.editor.last_inner.x + app.editor.last_gutter_width;
+
+    // Line 15 is the middle change, the lowest bar this window can show.
+    let lower = app.editor.last_inner.y + 14;
+    click_and_release(&mut app, bar_x, lower);
+    // The body can only centre itself once it knows its own height, which
+    // is the first paint.
+    draw(&mut app, 100, 30);
+    let peek = app
+        .hunk_peek
+        .as_ref()
+        .expect("the lower bar opened the peek too");
+    let body: Vec<String> = peek.lines.iter().map(|l| l.text.clone()).collect();
+    assert!(
+        body.iter().any(|l| l.contains("unchanged")),
+        "eleven quiet rows fold to one marker: {body:?}"
+    );
+    assert!(body.contains(&"value_FIFTEEN".to_string()), "{body:?}");
+    assert!(
+        body.contains(&"value_TWENTY_EIGHT".to_string()),
+        "the wheel reaches the change a screen below too: {body:?}"
+    );
+    assert_eq!(
+        peek.lines[peek.focus].text, "value_15",
+        "the peek is aimed at the row that was clicked, so its buttons are too"
+    );
+    assert!(
+        peek.scroll > 0,
+        "the body opened at the clicked change, not at the file's first hunk"
+    );
+    assert!(
+        peek.lines[usize::from(peek.scroll)..]
+            .iter()
+            .any(|l| l.text.contains("value_FIFTEEN")),
+        "the clicked change is on screen, not off the bottom"
+    );
+}
+/// The panel is as wide as the editor pane it was opened over, so its rows
+/// line up with the file's columns, and its own gutter numbers each row on
+/// both sides: HEAD's over the file's.
+#[test]
+fn the_hunk_peek_spans_the_editor_pane_and_numbers_both_sides() {
+    let (mut app, _t) = app_with_change_bars();
+    draw(&mut app, 100, 30);
+    let bar_x = app.editor.last_inner.x + app.editor.last_gutter_width;
+    let bar_y = app.editor.last_inner.y + 4;
+    click_and_release(&mut app, bar_x, bar_y);
+    draw(&mut app, 100, 30);
+    let peek = app
+        .hunk_peek
+        .as_ref()
+        .expect("the bar click opened the peek");
+    assert_eq!(
+        (peek.last_area.x, peek.last_area.width),
+        (app.editor.last_inner.x, app.editor.last_inner.width),
+        "the panel takes the pane's width"
+    );
+    let numbers: Vec<(Option<usize>, Option<usize>)> =
+        peek.lines.iter().map(|l| (l.old, l.new)).collect();
+    let removed = numbers
+        .iter()
+        .position(|(old, new)| *old == Some(4) && new.is_none())
+        .expect("the - row shows HEAD's line 5");
+    assert_eq!(
+        numbers[removed + 1],
+        (None, Some(4)),
+        "its + partner shows the file's line 5: {numbers:?}"
+    );
+    assert!(
+        numbers
+            .iter()
+            .any(|(old, new)| *old == Some(6) && *new == Some(6)),
+        "context rows show both: {numbers:?}"
+    );
+}
+/// A staged hunk still peeks — its diff is worth seeing — but the peek has
+/// no stage button: its cell stays dead and clicks there do nothing.
+#[test]
+fn a_staged_hunk_peek_shows_the_diff_but_no_stage_button() {
+    let (mut app, t) = app_with_change_bars();
+    git_ok(t.path(), &["add", "v.txt"]); // the whole file staged
+    app.sync_git_gutters();
+    draw(&mut app, 100, 30);
+    let bar_x = app.editor.last_inner.x + app.editor.last_gutter_width;
+    let bar_y = app.editor.last_inner.y + 4;
+    click_and_release(&mut app, bar_x, bar_y);
+    let peek = app.hunk_peek.as_ref().expect("staged marks still peek");
+    assert!(peek.staged, "the mark came from the staged pass");
+    draw(&mut app, 100, 30);
+    let peek = app.hunk_peek.as_ref().unwrap();
+    assert_eq!(peek.btn_stage, ratatui::layout::Rect::default());
+    assert_eq!(peek.btn_revert.width, 1, "revert of a staged hunk stays");
+}
+
+/// `value_1`..`value_20` committed as `value_i .` lines, line 5 changed
+/// and line 9 deleted (the #1352 shape, with punctuation to hover), plus an
+/// error diagnostic on the `.` of line 8 — punctuation hovers resolve
+/// synchronously, with no language server in the way.
+fn app_with_squiggle_and_change_bars() -> (App, tempfile::TempDir) {
+    use crate::lsp::manager::{Diagnostic, DiagnosticSeverity};
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("v.txt");
+    let body: String = (1..=20).map(|i| format!("value_{i} .\n")).collect();
+    std::fs::write(&f, &body).unwrap();
+    git_ok(root, &["add", "v.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "values"]);
+    let edited: String = (1..=20)
+        .filter(|&i| i != 9)
+        .map(|i| {
+            if i == 5 {
+                String::from("value_FIVE .\n")
+            } else {
+                format!("value_{i} .\n")
+            }
+        })
+        .collect();
+    std::fs::write(&f, &edited).unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    app.editor.apply_diagnostics(
+        f.clone(),
+        vec![Diagnostic {
+            start_line: 7,
+            start_char: 8,
+            end_line: 7,
+            end_char: 9,
+            severity: DiagnosticSeverity::Error,
+            message: String::from("unexpected token"),
+            tags: Default::default(),
+            code: None,
+            origin: None,
+        }],
+    );
+    (app, tmp)
+}
+
+/// The peek covers the code under it, so a pointer resting on the peek must
+/// not surface a tooltip for what the peek hides — the peek is what the
+/// pointer is over, and the peek has no tooltip. The same cell hovers
+/// normally while the peek is shut.
+#[test]
+fn the_open_hunk_peek_keeps_the_hover_tooltips_under_it() {
+    let (mut app, _t) = app_with_squiggle_and_change_bars();
+    draw(&mut app, 100, 30);
+    let text_x = app.editor.last_inner.x + app.editor.last_gutter_width + 1;
+    let cell = (text_x + 8, app.editor.last_inner.y + 7); // the `.` of value_8 .
+    app.hover_at_cell(cell.0, cell.1);
+    assert!(
+        app.hover.popup.is_some(),
+        "without the peek the squiggle hovers"
+    );
+    let bar_x = app.editor.last_inner.x + app.editor.last_gutter_width;
+    let bar_y = app.editor.last_inner.y + 4;
+    click_and_release(&mut app, bar_x, bar_y);
+    draw(&mut app, 100, 30);
+    let area = app
+        .hunk_peek
+        .as_ref()
+        .expect("the bar opened the peek")
+        .last_area;
+    assert!(
+        rect_contains(area, cell.0, cell.1),
+        "the squiggle's cell lies under the peek: {area:?}"
+    );
+    // A dwell armed while the pointer rests on that cell must not fire.
+    let past = std::time::Instant::now() - HOVER_DELAY * 2;
+    app.hover.dwell.on_move(past, cell.0, cell.1);
+    app.poll_hover();
+    assert!(
+        app.hover.popup.is_none(),
+        "no tooltip for code the peek hides"
+    );
+    // A pointer moving onto the peek arms no dwell at all.
+    app.handle_mouse(mouse(MouseEventKind::Moved, cell.0, cell.1));
+    assert!(
+        app.hover.dwell.cell().is_none(),
+        "the peek's area arms no hover dwell"
+    );
+    // And the direct resolution is guarded too.
+    app.hover_at_cell(cell.0, cell.1);
+    assert!(
+        app.hover.popup.is_none(),
+        "the peek's area resolves no hover"
+    );
+}
+
+/// `value_1`..`value_30` committed, then line 5 replaced by a row far
+/// wider than any pane and lines 15 and 28 changed a screen lower: the peek
+/// opened on line 5 has both a taller change set to scroll down and a
+/// longer row to slide. The long row makes the editor's horizontal
+/// scrollbar appear, which costs the pane its last text row — so the long
+/// change must sit on a bar the test can still click.
+fn app_with_a_long_row_and_distant_bars() -> (App, tempfile::TempDir) {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("v.txt");
+    let body: String = (1..=30).map(|i| format!("value_{i}\n")).collect();
+    std::fs::write(&f, &body).unwrap();
+    git_ok(root, &["add", "v.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "values"]);
+    let long = format!("HEAD_MARK_{}TAIL_MARK", "x".repeat(60));
+    let edited: String = (1..=30)
+        .map(|i| match i {
+            5 => format!("{long}\n"),
+            15 => String::from("value_FIFTEEN\n"),
+            28 => String::from("value_TWENTY_EIGHT\n"),
+            _ => format!("value_{i}\n"),
+        })
+        .collect();
+    std::fs::write(&f, &edited).unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    (app, tmp)
+}
+
+/// While the peek is open the plain arrow keys read it instead of the file
+/// behind it: Up/Down carry its body as the wheel does, the caret stays put
+/// under it, and any other key — modified arrows included — still retires
+/// the peek and keeps its old meaning.
+#[test]
+fn the_arrow_keys_navigate_the_open_hunk_peek() {
+    let (mut app, _t) = app_with_a_long_row_and_distant_bars();
+    draw(&mut app, 100, 30);
+    let bar_x = app.editor.last_inner.x + app.editor.last_gutter_width;
+    let bar_y = app.editor.last_inner.y + 4; // line 5: the long row
+    click_and_release(&mut app, bar_x, bar_y);
+    draw(&mut app, 100, 30);
+    let peek = app.hunk_peek.as_ref().expect("the bar opened the peek");
+    let scroll_before = peek.scroll;
+    let max = peek.max_scroll(peek.last_area);
+    assert!(
+        usize::from(max) > usize::from(scroll_before),
+        "the change set is taller than the body shown: scroll {scroll_before}, max {max}"
+    );
+    let caret_before = (app.editor.cursor_row, app.editor.cursor_col);
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::Down, KeyModifiers::empty()))
+            .unwrap();
+    }
+    let peek = app
+        .hunk_peek
+        .as_ref()
+        .expect("Down scrolls the peek instead of retiring it");
+    let down = peek.scroll;
+    assert!(
+        down > scroll_before,
+        "Down carries the body like the wheel: {scroll_before} -> {down}"
+    );
+    assert_eq!(down, (scroll_before + 3).min(max));
+    for _ in 0..2 {
+        app.handle_key(key(KeyCode::Up, KeyModifiers::empty()))
+            .unwrap();
+    }
+    assert_eq!(
+        app.hunk_peek
+            .as_ref()
+            .expect("Up scrolls it back, still open")
+            .scroll,
+        down - 2
+    );
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        caret_before,
+        "the caret stays put under the peek while its arrows run"
+    );
+    // The long row hangs off the pane's edge; the peek's own Left/Right
+    // slide it sideways so the hidden end becomes readable.
+    let peek_area = app
+        .hunk_peek
+        .as_ref()
+        .expect("the peek is still open")
+        .last_area;
+    let maxh = app.hunk_peek.as_ref().unwrap().max_hscroll(peek_area);
+    assert!(
+        usize::from(maxh) >= 5,
+        "the long row is worth sliding: max {maxh}"
+    );
+    for _ in 0..5 {
+        app.handle_key(key(KeyCode::Right, KeyModifiers::empty()))
+            .unwrap();
+    }
+    let peek = app
+        .hunk_peek
+        .as_ref()
+        .expect("Right slides the peek, not the caret under it");
+    assert_eq!(peek.hscroll, 5, "Right slides the long row sideways");
+    app.handle_key(key(KeyCode::Left, KeyModifiers::empty()))
+        .unwrap();
+    assert_eq!(
+        app.hunk_peek.as_ref().unwrap().hscroll,
+        4,
+        "Left slides it back"
+    );
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        caret_before,
+        "the caret is still put after the sideways arrows too"
+    );
+    // A modified arrow is not the peek's: it retires the peek and still
+    // moves the caret, as it did before the peek knew about arrows.
+    app.handle_key(key(KeyCode::Down, KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(app.hunk_peek.is_none(), "Shift+Down retires the peek");
+    assert_eq!(
+        app.editor.cursor_row,
+        caret_before.0 + 1,
+        "and Shift+Down still moves the caret"
+    );
+    // A plain letter still retires it and types as it always did.
+    click_and_release(&mut app, bar_x, bar_y);
+    assert!(app.hunk_peek.is_some(), "the bar opened the peek again");
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::empty()))
+        .unwrap();
+    assert!(app.hunk_peek.is_none(), "any other key still retires it");
+}
+
+/// #989: an App on the issue's repro, a merge stopped on a conflict.
+fn app_in_a_conflicted_merge() -> (App, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let readme = |run: &str| {
+        std::fs::write(p.join("README.md"), format!("# Orders\n\nRun `{run}`.\n")).unwrap()
+    };
+    git_init_with_identity(p);
+    readme("python pricing.py");
+    git_ok(p, &["add", "."]);
+    git_ok(p, &["commit", "-qm", "init"]);
+    git_ok(p, &["checkout", "-qb", "hotfix"]);
+    readme("python -m pricing");
+    git_ok(p, &["commit", "-qam", "fix"]);
+    git_ok(p, &["checkout", "-q", "main"]);
+    readme("uv run pricing.py");
+    git_ok(p, &["commit", "-qam", "uv"]);
+    assert!(
+        !git_succeeds(p, &["merge", "-q", "hotfix"]),
+        "the merge stops on the conflict"
+    );
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.source_control.message = String::from("Merge hotfix");
+    (app, tmp)
+}
+
+fn committed_readme(root: &std::path::Path) -> String {
+    git_stdout_untrimmed(root, &["show", "HEAD:README.md"])
+}
+
+#[test]
+fn commit_refuses_while_merge_conflicts_are_unresolved() {
+    let (mut app, tmp) = app_in_a_conflicted_merge();
+    app.commit_source_control();
+    wait_for_git_net(&mut app);
+    assert!(
+        !committed_readme(tmp.path()).contains("<<<<<<<"),
+        "the conflict markers were committed"
+    );
+    let feedback = app
+        .source_control
+        .commit_feedback
+        .clone()
+        .unwrap_or_default();
+    assert!(feedback.contains("Resolve 1 merge conflict"), "{feedback}");
+    assert!(app.source_control.commit_feedback_is_error);
+    assert_eq!(
+        app.source_control.message, "Merge hotfix",
+        "the message is kept"
+    );
+}
+
+#[test]
+fn commit_all_refuses_while_merge_conflicts_are_unresolved() {
+    // Commit All stages everything first, and `git add -A` marks a conflict
+    // resolved with its markers in it.
+    let (mut app, tmp) = app_in_a_conflicted_merge();
+    app.commit_all_source_control();
+    assert!(!committed_readme(tmp.path()).contains("<<<<<<<"));
+    assert_eq!(
+        crate::git::unmerged_paths(tmp.path()),
+        vec![String::from("README.md")],
+        "nothing was staged"
+    );
+    assert!(
+        app.status.contains("Resolve 1 merge conflict"),
+        "{}",
+        app.status
+    );
+}
+
+#[test]
+fn git_gutter_baseline_comes_from_a_repo_below_the_workspace_root() {
+    let (tmp, f) = nested_repo_1227();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.sync_git_gutters();
+    assert_eq!(
+        app.editor.git_head_lines,
+        Some(crate::packed_lines::PackedLines::from(&["one", "two"][..])),
+        "the committed text of sub/plain.txt is the gutter baseline"
+    );
+}
+
+#[test]
+fn git_gutter_baseline_stays_empty_for_a_file_outside_any_repo() {
+    let (tmp, _) = nested_repo_1227();
+    let loose = tmp.path().join("loose.txt");
+    std::fs::write(&loose, "x\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&loose).unwrap();
+    app.sync_git_gutters();
+    assert_eq!(app.editor.git_head_lines, None);
+}
+
+#[test]
+fn source_control_lists_the_repo_found_one_folder_down() {
+    let (tmp, _) = nested_repo_1227();
+    std::fs::create_dir(tmp.path().join("plain_dir")).unwrap();
+    std::fs::create_dir_all(tmp.path().join(".hidden/.git")).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.sidebar_view = SidebarView::SourceControl;
+    let _ = draw_buffer(&mut app, 140, 50);
+    let sub = tmp.path().join("sub").canonicalize().unwrap();
+    assert_eq!(
+        app.source_control.nested_repos,
+        vec![(String::from("sub/"), sub.clone())],
+        "only sub/ holds a repo; hidden folders are skipped"
+    );
+    assert_eq!(
+        app.source_control.last_init_repo_button_area,
+        Rect::default()
+    );
+    let (btn, _) = app.source_control.nested_repo_button_areas[0].clone();
+    left_click(&mut app, btn.x + btn.width / 2, btn.y + 1);
+    assert_eq!(app.workspace_root(), sub.as_path());
+}
+
+#[test]
+fn source_control_still_offers_initialize_with_no_repo_below() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("plain_dir")).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.sidebar_view = SidebarView::SourceControl;
+    let _ = draw_buffer(&mut app, 140, 50);
+    assert!(app.source_control.nested_repos.is_empty());
+    assert!(app.source_control.last_init_repo_button_area.width > 0);
+}
+
+/// Clicking a changed submodule shows what moved in it, the commit range
+/// and its own changes, instead of "git show HEAD failed: bad object"
+/// (#1235).
+#[test]
+fn clicking_a_changed_submodule_shows_its_diff() {
+    let (_tmp, root) = repo_with_moved_dirty_submodule();
+    let mut app = App::new(root.clone()).unwrap();
+    app.source_control.entries = vec![crate::git::ChangeEntry {
+        path: "lib".into(),
+        kind: crate::git::ChangeKind::Modified,
+        ..Default::default()
+    }];
+    app.set_sidebar_view(SidebarView::SourceControl);
+    app.open_source_control_entry(0);
+    assert!(!app.status.contains("failed"), "status: {}", app.status);
+    assert_eq!(
+        app.editor.path.as_deref(),
+        Some(std::path::Path::new("lib (submodule)"))
+    );
+    let text = app.editor.lines.join("\n");
+    assert!(text.starts_with("Submodule lib "), "{text}");
+    assert!(text.contains("> l2"), "the commit it moved to: {text}");
+    assert!(
+        text.contains("+dirty"),
+        "and its uncommitted change: {text}"
+    );
+}
+
+/// Discard on a submodule changes nothing, so it must not report
+/// "Discarded": it refuses and says why, leaving the submodule as it was.
+#[test]
+fn discarding_a_submodule_refuses_instead_of_claiming_success() {
+    let (_tmp, root) = repo_with_moved_dirty_submodule();
+    let inner_head = git_stdout_untrimmed(&root.join("lib"), &["rev-parse", "HEAD"]);
+    let mut app = App::new(root.clone()).unwrap();
+    app.pending_discard = Some(PendingDiscard {
+        root: root.clone(),
+        rel_path: "lib".into(),
+        untracked: false,
+        staged: false,
+    });
+    app.confirm_pending_discard();
+    assert!(
+        !app.status.starts_with("Discarded"),
+        "status: {}",
+        app.status
+    );
+    assert!(app.status.contains("submodule"), "status: {}", app.status);
+    assert_eq!(
+        git_stdout_untrimmed(&root.join("lib"), &["rev-parse", "HEAD"]),
+        inner_head
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("lib/lib.txt")).unwrap(),
+        "v2\ndirty\n"
+    );
+}
+
+/// Negative: in the same repository a plain file still discards, and a
+/// staged submodule (`git add lib`, which records the new commit) is a
+/// submodule all the same.
+#[test]
+fn a_plain_file_beside_a_submodule_still_discards() {
+    let (_tmp, root) = repo_with_moved_dirty_submodule();
+    std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.pending_discard = Some(PendingDiscard {
+        root: root.clone(),
+        rel_path: "a.txt".into(),
+        untracked: false,
+        staged: false,
+    });
+    app.confirm_pending_discard();
+    assert_eq!(app.status, "Discarded a.txt");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "one\n"
+    );
+
+    git_ok(&root, &["add", "lib"]);
+    let err = crate::git::discard_path(&root, "lib", false, true).unwrap_err();
+    assert!(err.contains("submodule"), "{err}");
+}
+
+#[test]
+fn the_selected_source_control_change_is_announced() {
+    use crate::git::{ChangeEntry, ChangeKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.focus = Pane::Tree;
+    app.sidebar_view = SidebarView::SourceControl;
+    let change = |path: &str, kind| ChangeEntry {
+        path: path.into(),
+        kind,
+        additions: 1,
+        deletions: 0,
+    };
+    app.source_control.entries = vec![
+        change("app.py", ChangeKind::Modified),
+        change("new.py", ChangeKind::StagedAdded),
+    ];
+    app.source_control.selected_change = None;
+    let snap = app.a11y_snapshot();
+    assert_eq!(snap.focus, "Source Control, 2 changes");
+    assert_eq!(snap.item, None, "nothing selected, nothing read");
+    app.source_control.selected_change = Some(1);
+    assert_eq!(
+        app.a11y_snapshot().item.as_deref(),
+        Some("new.py, added, staged")
+    );
+    app.source_control.selected_change = Some(0);
+    assert_eq!(
+        app.a11y_snapshot().item.as_deref(),
+        Some("app.py, modified")
+    );
+}
+
+/// #1445: a clone's `origin/HEAD`, which git shortens to plain `origin`,
+/// is a pointer, not a branch: the picker lists no `origin` row.
+#[test]
+fn the_branch_picker_lists_no_remote_head_in_a_clone() {
+    let (_tmp, clone) = clone_with_two_remotes();
+    let mut app = App::new(clone.clone()).unwrap();
+    app.open_branch_picker();
+    let shown: Vec<String> = app
+        .branch_picker
+        .as_ref()
+        .expect("the picker opens")
+        .branches
+        .iter()
+        .map(|b| b.display.clone())
+        .collect();
+    assert!(
+        !shown.iter().any(|d| d == "origin" || d.ends_with("/HEAD")),
+        "{shown:?}"
+    );
+    // Both remotes' copies of `feat` are listed: the pick decides which.
+    assert!(shown.contains(&"origin/feat".to_string()), "{shown:?}");
+    assert!(shown.contains(&"upstream/feat".to_string()), "{shown:?}");
+}
+
+/// #1445: picking a branch that two remotes carry checks it out tracking
+/// the remote picked, where `git switch feat` refused the ambiguous name.
+#[test]
+fn picking_a_branch_on_two_remotes_tracks_the_remote_picked() {
+    let (_tmp, clone) = clone_with_two_remotes();
+    let app = pick_branch(&clone, "upstream/feat");
+    assert!(
+        app.branch_picker.is_none(),
+        "the switch worked: {}",
+        app.status
+    );
+    assert_eq!(git_ok(&clone, &["branch", "--show-current"]), "feat");
+    assert_eq!(
+        git_ok(&clone, &["rev-parse", "--abbrev-ref", "feat@{upstream}"]),
+        "upstream/feat"
+    );
+}
+
+/// #1445: a remote whose name holds a `/` is split by the remote list, not
+/// at the first `/`, so its branch checks out as itself.
+#[test]
+fn a_remote_named_with_a_slash_checks_out_its_branch() {
+    let (_tmp, clone) = clone_with_two_remotes();
+    let app = pick_branch(&clone, "my/fork/solo");
+    assert!(
+        app.branch_picker.is_none(),
+        "the switch worked: {}",
+        app.status
+    );
+    assert_eq!(git_ok(&clone, &["branch", "--show-current"]), "solo");
+    assert_eq!(
+        git_ok(&clone, &["rev-parse", "--abbrev-ref", "solo@{upstream}"]),
+        "my/fork/solo"
+    );
+}
+
+/// #1445 negative: a local branch still hides the remote ones of the same
+/// name, and picking a local branch is a plain switch.
+#[test]
+fn a_local_branch_hides_its_remotes_and_switches_plainly() {
+    let (_tmp, clone) = clone_with_two_remotes();
+    git_ok(&clone, &["switch", "-q", "-c", "side"]);
+    let mut app = App::new(clone.clone()).unwrap();
+    app.open_branch_picker();
+    let shown: Vec<String> = app
+        .branch_picker
+        .as_ref()
+        .unwrap()
+        .branches
+        .iter()
+        .map(|b| b.display.clone())
+        .collect();
+    assert!(!shown.iter().any(|d| d.ends_with("/main")), "{shown:?}");
+    drop(app);
+    let app = pick_branch(&clone, "main");
+    assert!(app.branch_picker.is_none(), "{}", app.status);
+    assert_eq!(git_ok(&clone, &["branch", "--show-current"]), "main");
+}
+
 /// A modified file whose tab has unsaved edits, opened from Source Control
 /// (#1572): `seed.txt` is `a = 2` on disk against `a = 1` at HEAD, and its
 /// open tab reads `# a = 2`.
@@ -7015,10 +8613,11 @@ fn unsaved_file_scm_diff_shows_buffer_reuses_tab_and_gates_hunk_actions() {
 }
 
 /// #1572: Source Control diff finds an unsaved copy in an inactive split
-/// group, while a clean file's tab is reused directly as the diff and allows
-/// hunk staging.
+/// group and takes its text; with a clean file's tab open, the press opens
+/// the diff beside it and the row flips between the two views, hunk
+/// staging allowed.
 #[test]
-fn scm_diff_finds_unsaved_copy_in_inactive_split_and_reuses_clean_tab() {
+fn scm_diff_finds_unsaved_copy_in_inactive_split_and_flips_beside_a_clean_tab() {
     let (_tmp, _f, mut app, idx) = scm_app_with_an_unsaved_modified_file();
     app.split_editor();
     assert!(!app.editor.dirty, "the active group's copy is clean");
@@ -7048,8 +8647,21 @@ fn scm_diff_finds_unsaved_copy_in_inactive_split_and_reuses_clean_tab() {
         .position(|e| e.path == "seed.txt")
         .unwrap();
     app.open_source_control_entry(idx);
+    assert_eq!(
+        app.editor.tab_count(),
+        2,
+        "the press opens the diff beside the clean file tab"
+    );
     app.open_source_control_entry(idx);
-    assert_eq!(app.editor.tab_count(), 1, "the clean tab becomes the diff");
+    assert!(
+        app.editor.diff.is_none(),
+        "the repeat press flips to the file's tab"
+    );
+    app.open_source_control_entry(idx);
+    assert!(
+        app.editor.diff.is_some(),
+        "and flips back onto the diff tab"
+    );
     let diff = app.editor.diff.as_ref().expect("a diff view is open");
     assert_eq!(diff.right_lines, vec!["a = 2".to_string()]);
     app.stage_hunk_at_caret();
@@ -7577,4 +9189,96 @@ fn initialize_repository_palette_guards_existing_nested_and_parent_repos() {
     app.run_command(Command::GitInitializeRepository);
     assert!(!tmp.path().join(".git").exists(), "status: {}", app.status);
     assert!(app.status.contains("subfolders"), "{}", app.status);
+}
+
+/// #1090: after staging part of a hunk via Stage Selected Ranges, both `U`
+/// (unstage the staged portion) and `S` (stage the remaining unstaged portion)
+/// on that hunk — and selected-line unstaging against a partially staged index
+/// — must succeed instead of failing with "patch does not apply".
+#[test]
+fn partially_staged_hunk_supports_stage_and_unstage_hunk_and_selection() {
+    let (tmp, f) = repo_with_seed("alpha\nbeta\ngamma\ndelta\nepsilon\n");
+    let root = tmp.path();
+    std::fs::write(&f, "alpha\nBETA\nGAMMA\nDELTA\nepsilon\n").unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| {
+        a.source_control
+            .entries
+            .iter()
+            .any(|e| e.path == "seed.txt")
+    }));
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "seed.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+
+    // 1. Select only the GAMMA row (row 2) and stage it.
+    {
+        let diff = app.editor.diff.as_mut().expect("diff tab open");
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+        diff.extend_selection_to(2, 5);
+    }
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, "Staged selected lines in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nbeta\nGAMMA\ndelta\nepsilon\n"
+    );
+
+    // 2. Click inside the same hunk (row 1, zero-area selection) and press U:
+    // unstages the staged GAMMA portion cleanly.
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
+    }
+    app.unstage_hunk_at_caret();
+    assert_eq!(app.status, "Unstaged hunk in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nbeta\ngamma\ndelta\nepsilon\n",
+        "U on partially staged hunk must unstage the staged portion"
+    );
+
+    // 3. Stage GAMMA again, then click row 2 (zero-area) and press S:
+    // stages the remaining BETA and DELTA lines cleanly.
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+        diff.extend_selection_to(2, 5);
+    }
+    app.stage_hunk_at_caret();
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nbeta\nGAMMA\ndelta\nepsilon\n"
+    );
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+    }
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, "Staged hunk in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nBETA\nGAMMA\nDELTA\nepsilon\n",
+        "S on partially staged hunk must stage the remaining lines"
+    );
+
+    // 4. Select only GAMMA when BETA+GAMMA+DELTA are all staged, and press U:
+    // unstages only GAMMA while leaving BETA and DELTA staged.
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
+        diff.extend_selection_to(2, 5);
+    }
+    app.unstage_hunk_at_caret();
+    assert_eq!(app.status, "Unstaged selected lines in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "alpha\nBETA\ngamma\nDELTA\nepsilon\n",
+        "U on selected line must unstage only that line even with neighbouring staged edits"
+    );
 }

@@ -533,24 +533,8 @@ impl App {
     /// ponytail: synchronous fetch on the tick. Move to the git worker thread
     /// if opening a file in a huge repo ever visibly hitches.
     pub(super) fn sync_git_gutters(&mut self) {
-        // Nothing to fetch on most passes: every tab's baseline is already
-        // for its file. Looked at before anything is built, so an idle pass
-        // allocates nothing here (#2062).
-        let stale = self
-            .editor_layout
-            .all_groups(&self.editor)
-            .flat_map(|g| g.editors.iter())
-            .any(|ed| ed.path.is_some() && ed.git_baseline_for.as_deref() != ed.path.as_deref());
-        if !stale {
-            return;
-        }
-        // `HEAD:<rel>` pathspecs resolve against the toplevel (#139), and
-        // each file resolves against the repo of ITS owning workspace
-        // root (#149). Precompute (workspace root → repo toplevel) so the
-        // editor loop below borrows nothing else off self.
-        // A root in no repo (or with no status reply yet) maps to `None`,
-        // and the file's own repo is asked instead: a workspace opened
-        // above its repo still gets gutters (#1227).
+        // Precompute repo bases for all workspace roots (borrows self once
+        // before any mutable borrow of editor_layout).
         let repo_bases: Vec<(PathBuf, Option<PathBuf>)> = self
             .roots
             .iter()
@@ -570,37 +554,48 @@ impl App {
                 .and_then(|(_, repo)| repo.clone())
                 .or_else(|| path.parent().and_then(crate::git::repo_toplevel))
         };
-        // Keyed by encoding too: the same file open in two tabs under two
-        // encodings needs HEAD decoded each tab's way (#1242).
-        let mut fetched: std::collections::HashMap<
-            (PathBuf, &str),
-            Option<crate::packed_lines::PackedLines>,
-        > = std::collections::HashMap::new();
+
+        // Fetch HEAD baselines only when the file opened has changed or HEAD
+        // moved; index content is fetched every tick since stage/unstage can
+        // change it without the file path changing.
+        let stale = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .any(|ed| ed.path.is_some() && ed.git_baseline_for.as_deref() != ed.path.as_deref());
+
         let groups = self.editor_layout.all_groups_mut(&mut self.editor);
         for ed in groups.flat_map(|g| g.editors.iter_mut()) {
-            if ed.path.is_none() || ed.git_baseline_for.as_deref() == ed.path.as_deref() {
-                continue;
-            }
             let Some(path) = ed.path.clone() else {
                 continue;
             };
-            // Untracked files / non-repo dirs yield Err here, so the gutter
-            // simply shows nothing; the baseline-for marker still updates so we
-            // don't re-shell every tick.
             let enc = ed.encoding;
-            let head = fetched
-                .entry((path.clone(), enc.name()))
-                .or_insert_with(|| {
-                    let root = repo_for(&path)?;
-                    path.strip_prefix(&root)
-                        .ok()
-                        .and_then(|rel| rel.to_str())
-                        .and_then(|rel| crate::git::read_bytes_at_head(&root, rel).ok())
-                        .and_then(|bytes| crate::widgets::editor::decode_blob(&bytes, enc))
-                        .map(|text| text.lines().collect())
-                })
-                .clone();
-            ed.set_git_head_lines(path, head);
+            let Some(root) = repo_for(&path) else {
+                continue;
+            };
+
+            if stale {
+                // Fetch HEAD baseline when file/HEAD changed.
+                let rel = match path.strip_prefix(&root).ok().and_then(|r| r.to_str()) {
+                    Some(r) => r,
+                    None => continue,
+                };
+                let head = crate::git::read_bytes_at_head(&root, rel)
+                    .ok()
+                    .and_then(|bytes| crate::widgets::editor::decode_blob(&bytes, enc))
+                    .map(|text| text.lines().collect());
+                ed.set_git_head_lines(path.clone(), head);
+            }
+
+            // Always fetch the index (staged) version for staged/unstaged gutter.
+            if let Some(rel) = path.strip_prefix(&root).ok().and_then(|r| r.to_str()) {
+                let index = crate::git::read_bytes_at_index(&root, rel)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| crate::widgets::editor::decode_blob(&bytes, enc))
+                    .map(|text| text.lines().collect());
+                ed.set_git_index_lines(path, index);
+            }
         }
     }
 
@@ -1637,21 +1632,32 @@ impl App {
         self.spawn_git_view(move || {
             let result = crate::git::show_stash(&root, index);
             Box::new(move |app: &mut App| match result {
-                Ok(text) => match app.editor.open_text_buffer(Path::new(&label), &text) {
-                    Ok(()) => {
-                        app.focus_pane(Pane::Editor);
-                        app.sync_open_file_poll_mtime();
-                        app.status = format!("Opened {label}");
+                Ok(raw) => {
+                    // Section by section: the stash's patch quotes each
+                    // stashed file in that file's own encoding, and its paths
+                    // are relative to the repository top.
+                    let top = crate::git::repo_toplevel(&root).unwrap_or_else(|| root.clone());
+                    let text = decoded_patch(&top, &raw, |p| app.diff_text_encoding(p));
+                    match app.editor.open_text_buffer(Path::new(&label), &text) {
+                        Ok(()) => {
+                            app.focus_pane(Pane::Editor);
+                            app.sync_open_file_poll_mtime();
+                            app.status = format!("Opened {label}");
+                        }
+                        Err(e) => app.status = format!("Open stash failed: {e}"),
                     }
-                    Err(e) => app.status = format!("Open stash failed: {e}"),
-                },
+                }
                 Err(e) => app.status = format!("Show stash failed: {e}"),
             })
         });
     }
 
-    /// Open a commit's full patch (header, message, diffstat, diff) in a
-    /// read-only scratch tab — the graph's click-through, tig's enter key.
+    /// Open a commit's changes in a rendered patch tab — the graph's
+    /// click-through, tig's enter key. The hunks wear the hunk peek's line
+    /// numbers, signs and colour bands; each file is named over a rule that
+    /// separates it from the last; the commit block (hash, author, date,
+    /// message) stays on top. The diffstat `git show` prints is dropped —
+    /// the name lines carry their own `+N −M`.
     pub(super) fn open_commit_patch(&mut self, hash: &str, short_hash: &str) {
         let root = self.scm_root();
         let hash = hash.to_string();
@@ -1660,32 +1666,67 @@ impl App {
         self.spawn_git_view(move || {
             let result = crate::git::show_commit(&root, &hash);
             Box::new(move |app: &mut App| match result {
-                Ok(text) => {
-                    let label = format!("commit {short_hash}");
-                    match app.editor.open_text_buffer(Path::new(&label), &text) {
-                        Ok(()) => {
-                            app.focus_pane(Pane::Editor);
-                            app.sync_open_file_poll_mtime();
-                            app.status = format!("Opened commit {short_hash}");
-                        }
-                        Err(e) => app.status = format!("Open commit failed: {e}"),
-                    }
+                Ok(raw) => {
+                    // Section by section: a commit's patch carries each
+                    // touched file in that file's own encoding. Its paths are
+                    // relative to the repository top, which is not the root
+                    // Source Control shows when that root is a folder in a repo.
+                    let top = crate::git::repo_toplevel(&root).unwrap_or_else(|| root.clone());
+                    let text = decoded_patch(&top, &raw, |p| app.diff_text_encoding(p));
+                    let view =
+                        crate::widgets::commit_patch::CommitPatchView::parse(&short_hash, &text);
+                    app.editor.open_commit_patch(view);
+                    app.focus_pane(Pane::Editor);
+                    app.sync_open_file_poll_mtime();
+                    app.status = format!("Opened commit {short_hash}");
                 }
                 Err(e) => app.status = format!("Show commit failed: {e}"),
             })
         });
     }
 
-    /// Open the change at `entry_idx` in the editor pane: a side-by-side
-    /// diff against HEAD for Modified / StagedModified entries (the
-    /// VS Code Source Control click behaviour), or a plain file open
-    /// for everything else where the working tree IS the only version
+    /// Keys on an open commit patch tab: line-by-line scroll (`j`/`k`, the
+    /// arrows), page jumps, Home/End, and `q`/Esc closing the tab. The view
+    /// owns no text, so every other key is swallowed; the wheel reaches the
+    /// same `scroll_by` through the mouse handler.
+    pub(super) fn handle_commit_patch_key(&mut self, key: KeyEvent) {
+        let page = (self.editor.last_inner.height as usize)
+            .saturating_sub(1)
+            .max(1) as isize;
+        let Some(view) = self.editor.commit_patch.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => view.scroll_by(1),
+            KeyCode::Up | KeyCode::Char('k') => view.scroll_by(-1),
+            KeyCode::PageDown | KeyCode::Char(' ') => view.scroll_by(page),
+            KeyCode::PageUp => view.scroll_by(-page),
+            KeyCode::Home => view.scroll_to(0),
+            KeyCode::End => view.scroll_to(usize::MAX),
+            _ => {}
+        }
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+            self.editor.close_active();
+            self.status = String::from("Closed the commit patch");
+        }
+    }
+
+    /// Press on the change row at `entry_idx` — a click or Enter. The
+    /// first press opens the row's default view: a side-by-side diff
+    /// against HEAD for Modified / StagedModified entries (the VS Code
+    /// Source Control click behaviour), or a plain file open for
+    /// everything else where the working tree IS the only version
     /// (Untracked, StagedAdded) or HEAD doesn't carry the file
-    /// (Deleted). Selection state on the panel updates so the user can
+    /// (Deleted). A repeat press on a modified row flips its two views:
+    /// from the diff to the file's own editable tab, from the file to
+    /// its diff, and once both tabs are open each press selects the
+    /// other tab. Selection state on the panel updates so the user can
     /// see which entry the editor is bound to.
     pub fn open_source_control_entry(&mut self, entry_idx: usize) {
         let root = self.scm_root();
-        self.open_source_control_entry_in(&root, entry_idx);
+        if !self.flip_source_control_views(&root, entry_idx) {
+            self.open_source_control_entry_in(&root, entry_idx);
+        }
     }
 
     /// [`Self::open_source_control_entry`] for the repository at
@@ -1761,72 +1802,31 @@ impl App {
                 }
             }
             ChangeKind::Modified | ChangeKind::StagedModified => {
-                // Both sides decoded the way the file's open tab decodes it,
-                // so a windows-1252 or UTF-16 file diffs too (#1242).
-                let enc = self.open_tab_encoding(&abs);
-                let texts =
-                    crate::git::read_bytes_at_head(scm_root, &entry.path).and_then(|head| {
-                        let working = std::fs::read(&abs).map_err(|e| e.to_string())?;
-                        let decode = |b: &[u8]| crate::widgets::editor::decode_blob(b, enc);
-                        decode(&head)
-                            .zip(decode(&working))
-                            .ok_or_else(|| format!("{} is not {}", entry.path, enc.name()))
-                    });
-                match texts {
-                    Ok((head_text, working_text)) => {
-                        let label = std::path::PathBuf::from(format!("{} (HEAD)", entry.path));
-                        // The working side is the open tab's unsaved text
-                        // when it has edits, in any split group.
-                        let unsaved = self.unsaved_text_in_any_group(&abs);
-                        match self.editor.open_head_diff_with_texts(
-                            label,
-                            &head_text,
-                            unsaved.as_deref().unwrap_or(&working_text),
-                            &abs,
-                            true,
-                            unsaved.is_some(),
-                        ) {
-                            Ok(()) => {
-                                self.tag_open_diff(
-                                    crate::widgets::diff::DiffSource::HeadVsWorking {
-                                        root: scm_root.to_path_buf(),
-                                        rel: entry.path.clone(),
-                                    },
-                                );
-                                if let Some(diff) = self.editor.diff.as_mut() {
-                                    diff.text_encoding = enc;
-                                }
-                                true
-                            }
-                            Err(e) => {
-                                self.status = format!("Diff failed: {e}");
-                                false
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let why = self.git_error_line("show HEAD", &e);
-                        self.status = format!("git show HEAD failed: {why}");
-                        // Fall back to plain open so the user still sees
-                        // something rather than nothing.
-                        if abs.is_file() {
-                            self.editor.open_pinned(&abs).is_ok()
-                        } else {
-                            false
-                        }
-                    }
-                }
+                // The fresh-open contract: a clean plain tab of the path
+                // is reused as the diff, so the palette and the first
+                // press never stack two views of one file.
+                self.open_scm_head_diff(scm_root, &entry.path, true)
             }
             ChangeKind::Deleted | ChangeKind::StagedDeleted => {
                 // No working-tree file to diff against — show the HEAD
                 // blob as a one-sided unified diff so every removed
                 // line is visible in red, matching `git diff` output
-                // for a deletion.
-                match crate::git::read_file_at_head(scm_root, &entry.path) {
+                // for a deletion. Decoded in the encoding the file's tab
+                // uses, or the one opening it would have picked: the file
+                // is gone from disk, but its blob is in the file's own
+                // encoding, and reading that as UTF-8 left the row's click
+                // with "git show HEAD failed" and no view at all (#1242).
+                let enc = self.diff_text_encoding(&abs);
+                match decoded_head(scm_root, &entry.path, enc) {
                     Ok(head_text) => {
                         let label = std::path::PathBuf::from(&entry.path);
                         match self.editor.open_deleted_diff_with_text(&label, &head_text) {
-                            Ok(()) => true,
+                            Ok(()) => {
+                                if let Some(diff) = self.editor.diff.as_mut() {
+                                    diff.text_encoding = enc;
+                                }
+                                true
+                            }
                             Err(e) => {
                                 self.status = format!("Open deletion view failed: {e}");
                                 false
@@ -1855,9 +1855,182 @@ impl App {
             }
         };
         if opened {
-            self.focus_pane(Pane::Editor);
-            self.sync_open_file_poll_mtime();
+            self.after_scm_view_opened();
         }
+    }
+
+    /// The tail every Source Control view-open shares: the editor takes
+    /// focus, and the file's poll mtime re-arms so an outside write is
+    /// caught while its view is on screen.
+    fn after_scm_view_opened(&mut self) {
+        self.focus_pane(Pane::Editor);
+        self.sync_open_file_poll_mtime();
+    }
+
+    /// The Source Control HEAD-vs-working-tree diff for `rel` in
+    /// `scm_root`: both sides read and decoded the way the file's open
+    /// tab decodes it, so a windows-1252 or UTF-16 file diffs too
+    /// (#1242); the working side taken from the open tab's unsaved text
+    /// when it has edits in any split group; the view tagged
+    /// `HeadVsWorking` so `refresh_open_diff_views` can rebuild it later.
+    /// `reuse_plain_tab` decides the fate of a clean plain tab of the
+    /// path: true replaces it with the diff (the fresh-open contract),
+    /// false opens the diff beside it (the flip's repeat press). Git
+    /// failures land in the status bar with a plain-open fallback;
+    /// returns whether a view opened.
+    fn open_scm_head_diff(&mut self, scm_root: &Path, rel: &str, reuse_plain_tab: bool) -> bool {
+        let abs = scm_root.join(rel);
+        let enc = self.open_tab_encoding(&abs);
+        let texts = crate::git::read_bytes_at_head(scm_root, rel).and_then(|head| {
+            let working = std::fs::read(&abs).map_err(|e| e.to_string())?;
+            let decode = |b: &[u8]| crate::widgets::editor::decode_blob(b, enc);
+            decode(&head)
+                .zip(decode(&working))
+                .ok_or_else(|| format!("{rel} is not {}", enc.name()))
+        });
+        match texts {
+            Ok((head_text, working_text)) => {
+                let label = std::path::PathBuf::from(format!("{rel} (HEAD)"));
+                let unsaved = self.unsaved_text_in_any_group(&abs);
+                match self.editor.open_head_diff_with_texts(
+                    label,
+                    &head_text,
+                    unsaved.as_deref().unwrap_or(&working_text),
+                    &abs,
+                    true,
+                    unsaved.is_some(),
+                    reuse_plain_tab,
+                ) {
+                    Ok(()) => {
+                        self.tag_open_diff(crate::widgets::diff::DiffSource::HeadVsWorking {
+                            root: scm_root.to_path_buf(),
+                            rel: rel.to_string(),
+                        });
+                        if let Some(diff) = self.editor.diff.as_mut() {
+                            diff.text_encoding = enc;
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        self.status = format!("Diff failed: {e}");
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                let why = self.git_error_line("show HEAD", &e);
+                self.status = format!("git show HEAD failed: {why}");
+                // Fall back to plain open so the user still sees
+                // something rather than nothing.
+                if abs.is_file() {
+                    self.editor.open_pinned(&abs).is_ok()
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// The flip half of [`Self::open_source_control_entry`], for rows
+    /// that have both views (modified, not a submodule): with the diff
+    /// open and the file not, the press opens the file's editable tab
+    /// beside the diff; with the file open and the diff not, it opens
+    /// the diff beside the file's tab; with both open, it selects the
+    /// tab the press is not looking at — the focused group's active tab
+    /// decides which that is. Flipping back onto a diff whose file tab
+    /// holds unsaved edits rebuilds the view from the buffer, the way a
+    /// fresh open does (#1572). Returns whether the press was a flip;
+    /// false means the row falls through to the default open.
+    fn flip_source_control_views(&mut self, scm_root: &Path, entry_idx: usize) -> bool {
+        use crate::git::ChangeKind;
+        let Some(entry) = self.source_control.entries.get(entry_idx).cloned() else {
+            return false;
+        };
+        if !matches!(
+            entry.kind,
+            ChangeKind::Modified | ChangeKind::StagedModified
+        ) || crate::git::is_submodule(scm_root, &entry.path)
+        {
+            return false;
+        }
+        let diff_tab = self.find_scm_diff_tab(scm_root, &entry.path);
+        let abs = scm_root.join(&entry.path);
+        let file_tab = self.find_plain_file_tab(&abs);
+        if diff_tab.is_none() && file_tab.is_none() {
+            return false; // the first press: the default open decides
+        }
+        self.source_control.selected_change = Some(entry_idx);
+        match (diff_tab, file_tab) {
+            // The diff is open and the file is not: the press opens the
+            // file's own editable tab beside the diff.
+            (Some(_), None) => match self.editor.open_pinned(&abs) {
+                Ok(()) => {
+                    self.after_scm_view_opened();
+                    true
+                }
+                Err(e) => {
+                    self.status = format!("Open failed: {e}");
+                    true
+                }
+            },
+            // The file is open and its diff is not: the press opens the
+            // diff beside the file's tab, leaving the tab alone.
+            (None, Some(_)) => {
+                let opened = self.open_scm_head_diff(scm_root, &entry.path, false);
+                if opened {
+                    self.after_scm_view_opened();
+                }
+                true
+            }
+            // Both views are open: select the one the press is not
+            // looking at.
+            (Some(diff_loc), Some(file_loc)) => {
+                let on_diff = diff_loc
+                    == (
+                        self.editor_layout.active_dfs_index(),
+                        self.editor.active_index(),
+                    );
+                if on_diff {
+                    self.select_editor_tab_in_group(file_loc);
+                } else {
+                    // A dirty file tab makes the open diff stale: move
+                    // onto the diff's tab first so the rebuild replaces
+                    // that tab in place, then rebuild from the buffer.
+                    let stale = self.tab_in_group(file_loc).is_some_and(|e| e.dirty);
+                    self.select_editor_tab_in_group(diff_loc);
+                    if stale && self.open_scm_head_diff(scm_root, &entry.path, false) {
+                        self.after_scm_view_opened();
+                    }
+                }
+                true
+            }
+            (None, None) => false, // the early return above owns this case
+        }
+    }
+
+    /// The Source Control diff tab for `rel` in `scm_root`, in any split
+    /// group: a diff view tagged `HeadVsWorking` for exactly that
+    /// repository and path. A TIMELINE or two-file diff of the same path
+    /// is a different view and does not answer the flip.
+    fn find_scm_diff_tab(&self, scm_root: &Path, rel: &str) -> Option<(usize, usize)> {
+        self.find_tab_in_any_group(|e| {
+            e.diff.as_ref().is_some_and(|d| {
+                matches!(
+                    &d.source,
+                    crate::widgets::diff::DiffSource::HeadVsWorking { root, rel: r }
+                        if root == scm_root && r == rel
+                )
+            })
+        })
+    }
+
+    /// The file's own editable tab for `abs`, in any split group: the
+    /// tab `open_pinned` would reuse — same path, no diff or symbol
+    /// view painted over the buffer.
+    fn find_plain_file_tab(&self, abs: &Path) -> Option<(usize, usize)> {
+        self.find_tab_in_any_group(|e| {
+            e.path.as_deref() == Some(abs) && e.diff.is_none() && e.symbol_view.is_none()
+        })
     }
 
     /// The card's Initialize Repository: `git init` in the folder Source
@@ -3343,6 +3516,8 @@ impl App {
                 return;
             }
         };
+        // Decoded per file: the patch quotes each changed file's own bytes.
+        let raw = self.decoded_repo_patch(&raw);
         let label = std::path::PathBuf::from("git diff --staged");
         if let Err(err) = self.editor.open_git_diff_side_by_side(&label, &raw) {
             self.source_control.commit_feedback = Some(format!("open failed: {err}"));
@@ -3399,6 +3574,8 @@ impl App {
                 format!("Showing git diff {branch}: no history in common, so against its tip"),
             ),
         };
+        // Decoded per file: the patch quotes each changed file's own bytes.
+        let raw = self.decoded_repo_patch(&raw);
         let label = std::path::PathBuf::from(title);
         if let Err(err) = self.editor.open_git_diff_side_by_side(&label, &raw) {
             self.source_control.commit_feedback = Some(format!("open failed: {err}"));
@@ -3433,6 +3610,8 @@ impl App {
                 return;
             }
         };
+        // Decoded per file: the patch quotes each changed file's own bytes.
+        let raw = self.decoded_repo_patch(&raw);
         let label = std::path::PathBuf::from("git diff HEAD~1");
         if let Err(err) = self.editor.open_git_diff_side_by_side(&label, &raw) {
             self.source_control.commit_feedback = Some(format!("open failed: {err}"));
@@ -3559,22 +3738,31 @@ impl App {
         }
     }
 
-    /// The workspace-relative path + single-hunk patch for the hunk under
-    /// the diff caret. Sets a status message and returns `None` when the
-    /// active tab isn't a working-tree diff or no hunk is at the cursor.
-    pub(super) fn diff_hunk_patch_at_caret(&mut self) -> Option<(String, String)> {
+    /// The workspace-relative path + single-hunk patch + the file's encoding
+    /// for the hunk under the diff caret. Sets a status message and returns
+    /// `None` when the active tab isn't a working-tree diff or no hunk is at
+    /// the cursor. The encoding names what the patch must be re-encoded in
+    /// before `git apply` sees it (see `apply_patch`).
+    pub(super) fn diff_hunk_patch_at_caret(
+        &mut self,
+    ) -> Option<(String, String, &'static encoding_rs::Encoding)> {
         let built = match self.editor.diff.as_ref() {
-            None => self.editor_hunk_patch_at_caret().map_err(str::to_string),
+            None => self
+                .editor_hunk_patch_at_caret()
+                .map(|(rel, patch)| (rel, patch, self.editor.encoding))
+                .map_err(str::to_string),
             Some(diff) if !diff.left_is_git_head => {
                 Err("Hunk actions need a working-tree diff from Source Control".to_string())
             }
             Some(diff) if diff.right_is_unsaved => {
                 Err("Save the file first: hunk actions apply to the file on disk".to_string())
             }
-            // The patch is built from the decoded text, which would put UTF-8
-            // bytes into a blob stored in another encoding (#1242).
-            Some(diff) if diff.text_encoding != encoding_rs::UTF_8 => Err(format!(
-                "Hunk actions work on UTF-8 files only; this diff is {}: stage the whole file",
+            // UTF-16 stays refused: `git apply` parses the patch's structural
+            // lines (`---`, `@@`) as plain bytes, and every UTF-16 unit of
+            // ASCII text carries a NUL — a UTF-16 patch is unreadable, while
+            // an ASCII-patched UTF-16 blob is corruption.
+            Some(diff) if is_utf16(diff.text_encoding) => Err(format!(
+                "Hunk actions don't support {}: stage the whole file",
                 diff.text_encoding.name()
             )),
             Some(diff) => match self.repo_relative_path(&diff.right_path) {
@@ -3583,7 +3771,7 @@ impl App {
                     None => Err("No change hunk at the cursor".to_string()),
                     Some(range) => {
                         let patch = diff.hunk_patch(&rel, range);
-                        Ok((rel, patch))
+                        Ok((rel, patch, diff.text_encoding))
                     }
                 },
             },
@@ -3602,32 +3790,295 @@ impl App {
     /// against HEAD, the same pair the gutter's bars come from. Refused
     /// with unsaved edits, since the patch is applied to the saved file.
     pub(super) fn editor_hunk_patch_at_caret(&mut self) -> Result<(String, String), &'static str> {
+        let ctx = self.editor_hunk_context_at_caret()?;
+        Ok((ctx.rel.clone(), ctx.diff.hunk_patch(&ctx.rel, ctx.range)))
+    }
+
+    /// `path` relative to the repository top level, where `git apply` runs
+    /// (#139's convention). Relative to the WORKSPACE, a workspace opened on
+    /// `repo/sub` sent `x` for `sub/x`, and every hunk action failed or hit
+    /// a same-named file at the top level.
+    pub(super) fn repo_relative_path(&self, path: &Path) -> Option<String> {
+        relative_to_repo(path, &self.scm_root())
+    }
+
+    /// Stage only the hunk (or selected lines) under the diff caret
+    /// (`git apply --cached`). Builds the patch against the live index
+    /// (`index -> working tree`) so partially-staged hunks stage the remaining
+    /// unstaged lines cleanly instead of failing with "patch does not apply"
+    /// (#1090).
+    pub fn stage_hunk_at_caret(&mut self) {
+        self.apply_index_hunk_action(false);
+    }
+
+    /// Remove only the hunk (or selected lines) under the diff caret from the
+    /// index (`git apply --cached -R`). Builds the patch against `HEAD -> index`
+    /// so partially-staged hunks unstage whatever part is staged instead of
+    /// failing with "patch does not apply" (#1090).
+    pub fn unstage_hunk_at_caret(&mut self) {
+        self.apply_index_hunk_action(true);
+    }
+
+    /// Shared implementation of [`Self::stage_hunk_at_caret`] (`unstage == false`)
+    /// and [`Self::unstage_hunk_at_caret`] (`unstage == true`), targeting the
+    /// live index so partially-staged hunks work for both whole hunks and
+    /// selected ranges (#1090).
+    fn apply_index_hunk_action(&mut self, unstage: bool) {
+        enum ResolvedTarget {
+            /// `(rel_path, abs_path, head_to_wt_diff, hunk_range, optional_selection, file encoding)`.
+            Diff {
+                rel: String,
+                abs: PathBuf,
+                diff: Box<crate::widgets::diff::DiffData>,
+                range: (usize, usize),
+                sel: Option<(usize, usize)>,
+                enc: &'static encoding_rs::Encoding,
+            },
+            Error(String),
+        }
+
+        let target = match self.editor.diff.as_ref() {
+            None => match self.editor_hunk_context_at_caret() {
+                Ok(ctx) => ResolvedTarget::Diff {
+                    rel: ctx.rel,
+                    abs: ctx.abs,
+                    diff: ctx.diff,
+                    range: ctx.range,
+                    sel: None,
+                    enc: self.editor.encoding,
+                },
+                Err(msg) => ResolvedTarget::Error(msg.to_string()),
+            },
+            Some(diff) if !diff.left_is_git_head => ResolvedTarget::Error(String::from(
+                "Hunk actions need a working-tree diff from Source Control",
+            )),
+            Some(diff) if diff.right_is_unsaved => ResolvedTarget::Error(String::from(
+                "Save the file first: hunk actions apply to the file on disk",
+            )),
+            Some(diff) if is_utf16(diff.text_encoding) => ResolvedTarget::Error(format!(
+                "Hunk actions don't support {}: stage the whole file",
+                diff.text_encoding.name()
+            )),
+            Some(diff) => match self.repo_relative_path(&diff.right_path) {
+                None => ResolvedTarget::Error(String::from("File is outside the repository")),
+                Some(rel) => {
+                    let sel = diff.selection.filter(|s| s.has_area()).and_then(|s| {
+                        let (start, end) = s.normalized();
+                        let lo = start.0.min(end.0);
+                        let hi = start.0.max(end.0).min(diff.rows.len().saturating_sub(1));
+                        let has_change = (lo..=hi).any(|i| {
+                            !matches!(
+                                diff.rows.get(i),
+                                Some(crate::diff::DiffRow::Equal { .. }) | None
+                            )
+                        });
+                        has_change.then_some((lo, hi))
+                    });
+                    let range = if let Some((lo, hi)) = sel {
+                        Some((lo, hi))
+                    } else {
+                        diff.hunk_range_at(diff.action_row())
+                    };
+                    match range {
+                        None => ResolvedTarget::Error(String::from("No change hunk at the cursor")),
+                        Some(range) => ResolvedTarget::Diff {
+                            rel,
+                            abs: diff.right_path.clone(),
+                            diff: Box::new(diff.clone()),
+                            range,
+                            sel,
+                            enc: diff.text_encoding,
+                        },
+                    }
+                }
+            },
+        };
+
+        let ResolvedTarget::Diff {
+            rel,
+            abs,
+            diff,
+            range,
+            sel,
+            enc,
+        } = target
+        else {
+            if let ResolvedTarget::Error(msg) = target {
+                self.status = msg;
+            }
+            return;
+        };
+
+        let is_selected = sel.is_some();
+        let root = self.scm_root();
+        // All three sides of the patch's world — index, HEAD, working tree —
+        // are read the way the tab decodes the file, and the finished patch
+        // is re-encoded into `enc` for `git apply` (`apply_patch`):
+        // context lines must byte-match the blobs git matches them against.
+        let index_res = decoded_index(&root, &rel, enc);
+
+        enum BuiltPatch {
+            Patch(String),
+            NothingToDo,
+        }
+
+        let built = match index_res {
+            Some(index_text) => {
+                if !unstage {
+                    // Stage: diff `index -> working tree` and select only rows
+                    // covered by this hunk (or selection) in the HEAD <-> WT diff.
+                    match decoded_disk(&abs, enc) {
+                        Some(disk_text) => {
+                            let idx_to_wt = crate::widgets::diff::DiffData::build_with_byte_check(
+                                PathBuf::from(&rel),
+                                abs.clone(),
+                                index_text.lines().map(str::to_string).collect(),
+                                disk_text.lines().map(str::to_string).collect(),
+                                Some(&index_text),
+                                Some(&disk_text),
+                            );
+                            match build_stage_patch_from_index(&rel, &diff, &idx_to_wt, range, sel)
+                            {
+                                Some(p) => BuiltPatch::Patch(p),
+                                None => BuiltPatch::NothingToDo,
+                            }
+                        }
+                        None => {
+                            let p = match sel {
+                                Some(s) => diff.selected_lines_patch(&rel, s),
+                                None => Some(diff.hunk_patch(&rel, range)),
+                            };
+                            match p {
+                                Some(p) => BuiltPatch::Patch(p),
+                                None => BuiltPatch::NothingToDo,
+                            }
+                        }
+                    }
+                } else {
+                    // Unstage: diff `HEAD -> index` and select only rows
+                    // covered by this hunk (or selection) in the HEAD <-> WT diff.
+                    match decoded_head(&root, &rel, enc) {
+                        Ok(head_text) => {
+                            let head_to_idx = crate::widgets::diff::DiffData::build_with_byte_check(
+                                PathBuf::from(&rel),
+                                PathBuf::from(&rel),
+                                head_text.lines().map(str::to_string).collect(),
+                                index_text.lines().map(str::to_string).collect(),
+                                Some(&head_text),
+                                Some(&index_text),
+                            );
+                            match build_unstage_patch_from_index(
+                                &rel,
+                                &diff,
+                                &head_to_idx,
+                                range,
+                                sel,
+                            ) {
+                                Some(p) => BuiltPatch::Patch(p),
+                                None => BuiltPatch::NothingToDo,
+                            }
+                        }
+                        Err(_) => {
+                            let p = match sel {
+                                Some(s) => diff.selected_lines_patch(&rel, s),
+                                None => Some(diff.hunk_patch(&rel, range)),
+                            };
+                            match p {
+                                Some(p) => BuiltPatch::Patch(p),
+                                None => BuiltPatch::NothingToDo,
+                            }
+                        }
+                    }
+                }
+            }
+            // File not yet in index (or unreadable in its encoding): fall
+            // back to HEAD <-> WT patch.
+            None => {
+                let p = match sel {
+                    Some(s) => diff.selected_lines_patch(&rel, s),
+                    None => Some(diff.hunk_patch(&rel, range)),
+                };
+                match p {
+                    Some(p) => BuiltPatch::Patch(p),
+                    None => BuiltPatch::NothingToDo,
+                }
+            }
+        };
+
+        let patch = match built {
+            BuiltPatch::Patch(p) => p,
+            BuiltPatch::NothingToDo => {
+                self.status = match (unstage, is_selected) {
+                    (false, true) => format!("Selected lines in {rel} are already staged"),
+                    (false, false) => format!("Hunk in {rel} is already staged"),
+                    (true, true) => format!("Selected lines in {rel} have no staged changes"),
+                    (true, false) => format!("Hunk in {rel} has no staged changes"),
+                };
+                return;
+            }
+        };
+
+        match crate::git::apply_patch(&root, &patch, enc, true, unstage) {
+            Ok(_) => {
+                self.status = match (unstage, is_selected) {
+                    (false, true) => format!("Staged selected lines in {rel}"),
+                    (false, false) => format!("Staged hunk in {rel}"),
+                    (true, true) => format!("Unstaged selected lines in {rel}"),
+                    (true, false) => format!("Unstaged hunk in {rel}"),
+                };
+                self.refresh_after_hunk_op();
+            }
+            Err(err) => {
+                let flat = format_git_patch_error(&err);
+                self.status = match (unstage, is_selected) {
+                    (false, true) => format!("Stage selected lines failed: {flat}"),
+                    (false, false) => format!("Stage hunk failed: {flat}"),
+                    (true, true) => format!("Unstage selected lines failed: {flat}"),
+                    (true, false) => format!("Unstage hunk failed: {flat}"),
+                };
+            }
+        }
+    }
+
+    /// Context for an editor-tab hunk action at the caret.
+    fn editor_hunk_context_at_caret(&mut self) -> Result<EditorHunkContext, &'static str> {
+        let row = self.editor.cursor_row;
+        self.editor_hunk_context_at(row)
+    }
+
+    /// Context for an editor-tab hunk action on `line`: the HEAD / disk pair
+    /// decoded the way the tab decodes it, the hunk range covering `line`,
+    /// and the repository-relative path `git apply` wants. Shared by the
+    /// caret commands and the change-bar peek, which acts on the clicked
+    /// line instead of the caret's.
+    fn editor_hunk_context_at(&mut self, row: usize) -> Result<EditorHunkContext, &'static str> {
         let Some(path) = self.editor.path.clone() else {
             return Err("Hunk actions need a file in a git repository");
         };
         if self.editor.dirty {
             return Err("Save the file first: hunk actions apply to the file on disk");
         }
-        let row = self.editor.cursor_row;
         let Some(mark) = self.editor.current_git_mark_at(row) else {
             return Err("No change at the cursor");
         };
         let rel = self
             .repo_relative_path(&path)
             .ok_or("File is outside the repository")?;
-        let head = crate::git::read_file_at_head(&self.scm_root(), &rel)
+        if is_utf16(self.editor.encoding) {
+            return Err("Hunk actions don't support UTF-16 files: stage the whole file");
+        }
+        let enc = self.editor.encoding;
+        let head = decoded_head(&self.scm_root(), &rel, enc)
             .map_err(|_| "This file has no version in HEAD")?;
-        let disk = std::fs::read_to_string(&path).map_err(|_| "Could not read the file")?;
+        let disk = decoded_disk(&path, enc).ok_or("Could not read the file")?;
         let data = crate::widgets::diff::DiffData::build_with_byte_check(
             PathBuf::from(&rel),
-            path,
+            path.clone(),
             head.lines().map(str::to_string).collect(),
             disk.lines().map(str::to_string).collect(),
             Some(&head),
             Some(&disk),
         );
-        // The diff row showing this line; a deletion bar sits on the line
-        // after the removed run, so its hunk is the row just above.
         use crate::diff::DiffRow;
         let at = data
             .rows
@@ -3639,7 +4090,7 @@ impl App {
                 DiffRow::Removed { .. } => false,
             })
             .map(|i| {
-                if mark == crate::widgets::editor::GitMark::Deleted {
+                if matches!(mark, crate::widgets::editor::GitMark::Deleted { .. }) {
                     i.saturating_sub(1)
                 } else {
                     i
@@ -3647,99 +4098,23 @@ impl App {
             })
             .ok_or("No change at the cursor")?;
         let range = data.hunk_range_at(at).ok_or("No change at the cursor")?;
-        Ok((rel.clone(), data.hunk_patch(&rel, range)))
-    }
-
-    /// The workspace-relative path + patch for the SELECTED lines of the
-    /// open working-tree diff (VS Code's "Stage Selected Ranges"), or
-    /// `None` when there is no selection spanning a changed row, so the
-    /// caller falls back to the whole-hunk action.
-    pub(super) fn diff_selected_lines_patch(&self) -> Option<(String, String)> {
-        let diff = self.editor.diff.as_ref()?;
-        // Not UTF-8: left to the hunk path, which refuses it with a reason.
-        if !diff.left_is_git_head
-            || diff.right_is_unsaved
-            || diff.text_encoding != encoding_rs::UTF_8
-        {
-            return None;
-        }
-        let sel = diff.selection?;
-        if !sel.has_area() {
-            return None;
-        }
-        let rel = self.repo_relative_path(&diff.right_path)?;
-        let (start, end) = sel.normalized();
-        let patch = diff.selected_lines_patch(&rel, (start.0, end.0))?;
-        Some((rel, patch))
-    }
-
-    /// `path` relative to the repository top level, where `git apply` runs
-    /// (#139's convention). Relative to the WORKSPACE, a workspace opened on
-    /// `repo/sub` sent `x` for `sub/x`, and every hunk action failed or hit
-    /// a same-named file at the top level.
-    pub(super) fn repo_relative_path(&self, path: &Path) -> Option<String> {
-        relative_to_repo(path, &self.scm_root())
-    }
-
-    /// Stage only the hunk under the diff caret (`git apply --cached`).
-    pub fn stage_hunk_at_caret(&mut self) {
-        // A selection spanning changed rows narrows the action to those
-        // lines (VS Code's "Stage Selected Ranges"); without one the whole
-        // hunk under the caret is staged, as before.
-        if let Some((rel, patch)) = self.diff_selected_lines_patch() {
-            match crate::git::apply_patch(&self.scm_root(), &patch, true, false) {
-                Ok(_) => {
-                    self.status = format!("Staged selected lines in {rel}");
-                    self.refresh_after_hunk_op();
-                }
-                Err(err) => self.status = format!("Stage selected lines failed: {err}"),
-            }
-            return;
-        }
-        let Some((rel, patch)) = self.diff_hunk_patch_at_caret() else {
-            return;
-        };
-        match crate::git::apply_patch(&self.scm_root(), &patch, true, false) {
-            Ok(_) => {
-                self.status = format!("Staged hunk in {rel}");
-                self.refresh_after_hunk_op();
-            }
-            Err(err) => self.status = format!("Stage hunk failed: {err}"),
-        }
-    }
-
-    /// Remove only the hunk under the diff caret from the index
-    /// (`git apply --cached -R`). Errors surface verbatim, e.g. when the
-    /// hunk was never staged.
-    pub fn unstage_hunk_at_caret(&mut self) {
-        // Same selection-first rule as staging: the reverse patch removes
-        // exactly the selected lines from the index.
-        if let Some((rel, patch)) = self.diff_selected_lines_patch() {
-            match crate::git::apply_patch(&self.scm_root(), &patch, true, true) {
-                Ok(_) => {
-                    self.status = format!("Unstaged selected lines in {rel}");
-                    self.refresh_after_hunk_op();
-                }
-                Err(err) => self.status = format!("Unstage selected lines failed: {err}"),
-            }
-            return;
-        }
-        let Some((rel, patch)) = self.diff_hunk_patch_at_caret() else {
-            return;
-        };
-        match crate::git::apply_patch(&self.scm_root(), &patch, true, true) {
-            Ok(_) => {
-                self.status = format!("Unstaged hunk in {rel}");
-                self.refresh_after_hunk_op();
-            }
-            Err(err) => self.status = format!("Unstage hunk failed: {err}"),
-        }
+        Ok(EditorHunkContext {
+            rel,
+            abs: path,
+            diff: Box::new(data),
+            range,
+            anchor: at,
+        })
     }
 
     /// Arm the revert-hunk confirm popup for the hunk under the caret.
     pub fn request_revert_hunk_at_caret(&mut self) {
-        if let Some((rel_path, patch)) = self.diff_hunk_patch_at_caret() {
-            self.pending_revert_hunk = Some(PendingRevertHunk { rel_path, patch });
+        if let Some((rel_path, patch, encoding)) = self.diff_hunk_patch_at_caret() {
+            self.pending_revert_hunk = Some(PendingRevertHunk {
+                rel_path,
+                patch,
+                encoding,
+            });
         }
     }
 
@@ -3747,9 +4122,36 @@ impl App {
         let Some(pr) = self.pending_revert_hunk.take() else {
             return;
         };
-        match crate::git::apply_patch(&self.scm_root(), &pr.patch, false, true) {
+        // The hunk a peek may have been showing is gone; retire it.
+        self.hunk_peek = None;
+        self.revert_hunk_patch(&pr.rel_path, &pr.patch, pr.encoding);
+    }
+
+    /// Revert the hunk under the caret with no confirm popup in the way. The
+    /// peek's `↩` runs this: a button the pointer is already on is a
+    /// deliberate click, and the peek retires on the way out. The `Revert
+    /// Hunk` command keeps its `y`, which asks because a keystroke is not
+    /// aimed at anything.
+    fn revert_hunk_at_caret_now(&mut self) {
+        let Some((rel_path, patch, encoding)) = self.diff_hunk_patch_at_caret() else {
+            return;
+        };
+        self.revert_hunk_patch(&rel_path, &patch, encoding);
+    }
+
+    /// The revert itself: `git apply -R` of one hunk's patch, then the
+    /// refresh that makes the file, its gutter and any open diff view agree
+    /// with the new bytes. `encoding` names what the patch is re-encoded in
+    /// before `git apply` sees it (see `apply_patch`).
+    fn revert_hunk_patch(
+        &mut self,
+        rel_path: &str,
+        patch: &str,
+        encoding: &'static encoding_rs::Encoding,
+    ) {
+        match crate::git::apply_patch(&self.scm_root(), patch, encoding, false, true) {
             Ok(_) => {
-                self.status = format!("Reverted hunk in {}", pr.rel_path);
+                self.status = format!("Reverted hunk in {rel_path}");
                 self.refresh_after_hunk_op();
                 // Reverted from an editor tab (#1352): show the restored text
                 // now rather than on the next file-system sweep.
@@ -3784,6 +4186,207 @@ impl App {
 
     pub fn cancel_pending_revert_hunk(&mut self) {
         self.pending_revert_hunk = None;
+    }
+
+    /// What a left-press on the git change bar does: open the hunk peek on
+    /// the file's change set, centred on that mark's hunk — VS Code's inline
+    /// change peek — or retire it when the same bar is clicked twice. `true`
+    /// when the press was the peek's, so the caret is not also placed under
+    /// the bar.
+    pub(super) fn hunk_peek_click(&mut self, col: u16, row: u16) -> bool {
+        use crate::diff::DiffRow;
+        use crate::widgets::editor::GitMark;
+        use crate::widgets::hunk_peek::{HunkPeek, PeekLine};
+        let Some(line) = self.editor.git_bar_line_at(col, row) else {
+            return false;
+        };
+        let Some(mark) = self.editor.current_git_mark_at(line) else {
+            return false;
+        };
+        if self.hunk_peek.as_ref().is_some_and(|p| {
+            p.line == line && self.editor.path.as_deref() == Some(p.path.as_path())
+        }) {
+            self.hunk_peek = None;
+            return true;
+        }
+        let ctx = match self.editor_hunk_context_at(line) {
+            Ok(ctx) => ctx,
+            Err(msg) => {
+                self.status = msg.to_string();
+                return true;
+            }
+        };
+        // The whole change set, so the wheel moves between hunks while the
+        // reader is looking at one of them and the peek stays on the file
+        // that owns the clicked bar. A run of unchanged rows longer than the
+        // context a hunk needs collapses into one fold marker: the peek then
+        // costs the changes it shows rather than the file's size, and a jump
+        // from hunk to hunk says so out loud.
+        const CTX_ROWS: usize = 3;
+        let changed: Vec<usize> = ctx
+            .diff
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !matches!(r, DiffRow::Equal { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        let (from, to) = match (changed.first(), changed.last()) {
+            (Some(first), Some(last)) => (
+                first.saturating_sub(CTX_ROWS),
+                (last + CTX_ROWS + 1).min(ctx.diff.rows.len()),
+            ),
+            _ => return true,
+        };
+        let mut lines: Vec<PeekLine> = Vec::new();
+        // Which `ctx.diff.rows` row each painted line came from — none for a
+        // fold marker — so the body can open on the one the bar clicked.
+        let mut src: Vec<Option<usize>> = Vec::new();
+        let mut next = 0usize;
+        let mut folded = 0usize;
+        for i in from..to {
+            while changed[next] < i.saturating_sub(CTX_ROWS) {
+                next += 1;
+            }
+            if changed[next] > i + CTX_ROWS {
+                folded += 1;
+                continue;
+            }
+            if folded > 0 {
+                lines.push(PeekLine::folded(folded));
+                src.push(None);
+                folded = 0;
+            }
+            let from_row = lines.len();
+            match ctx.diff.rows[i] {
+                DiffRow::Equal { left, right } => lines.push(PeekLine::context(
+                    ctx.diff.right_lines[right].clone(),
+                    left,
+                    right,
+                )),
+                DiffRow::Removed { left } => lines.push(PeekLine::removed(
+                    ctx.diff.left_lines[left].clone(),
+                    None,
+                    left,
+                )),
+                DiffRow::Added { right } => lines.push(PeekLine::added(
+                    ctx.diff.right_lines[right].clone(),
+                    None,
+                    right,
+                )),
+                DiffRow::Replaced { left, right } => {
+                    // One row each side, and the characters that differ
+                    // marked on both — what the diff tab calls its inline
+                    // change. Two lines with nothing left in common leave it
+                    // to the row's band, exactly as there.
+                    let l = ctx.diff.left_lines[left].clone();
+                    let r = ctx.diff.right_lines[right].clone();
+                    match crate::diff::changed_char_ranges(&l, &r) {
+                        Some((lrange, rrange)) => {
+                            lines.push(PeekLine::removed(l, Some(lrange), left));
+                            lines.push(PeekLine::added(r, Some(rrange), right));
+                        }
+                        None => {
+                            lines.push(PeekLine::removed(l, None, left));
+                            lines.push(PeekLine::added(r, None, right));
+                        }
+                    }
+                }
+            }
+            // `src` follows the lines rather than the rows they came from,
+            // since a `Replaced` row paints two of them.
+            src.extend((from_row..lines.len()).map(|_| Some(i)));
+        }
+        if folded > 0 {
+            lines.push(PeekLine::folded(folded));
+        }
+        let focus = src
+            .iter()
+            .position(|row| row.is_some_and(|row| row >= ctx.anchor))
+            .unwrap_or_default();
+        let (what, staged) = match mark {
+            GitMark::Added { staged } => ("added", staged),
+            GitMark::Modified { staged } => ("changed", staged),
+            GitMark::Deleted { staged } => ("deleted", staged),
+        };
+        let inner = self.editor.last_inner;
+        let anchor = (
+            inner.x + self.editor.last_gutter_width,
+            self.editor
+                .line_view_row(line)
+                .unwrap_or_else(|| inner.y + inner.height / 2),
+        );
+        self.hunk_peek = Some(HunkPeek::new(
+            ctx.abs.clone(),
+            line,
+            format!("{}: {what} \u{b7} line {}", ctx.rel, line + 1),
+            lines,
+            focus,
+            staged,
+            anchor,
+        ));
+        true
+    }
+
+    /// Mouse over the hunk peek: `✕` closes, `↩` reverts the peeked hunk on
+    /// the spot, `+` runs the very staging the keyboard command runs (both
+    /// for the peek's line, caret moved there so the shared machinery
+    /// resolves the same hunk), a press elsewhere retires the peek and is
+    /// swallowed so it never also moves the caret, and the wheel scrolls the
+    /// body. `true` when the event was the peek's.
+    pub(super) fn handle_hunk_peek_mouse(
+        &mut self,
+        kind: ratatui::crossterm::event::MouseEventKind,
+        col: u16,
+        row: u16,
+    ) -> bool {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let Some(peek) = self.hunk_peek.as_ref() else {
+            return false;
+        };
+        let inside = super::rect_contains(peek.last_area, col, row);
+        let (stage, revert, close, line) =
+            (peek.btn_stage, peek.btn_revert, peek.btn_close, peek.line);
+        match kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !inside {
+                    self.hunk_peek = None;
+                    return true;
+                }
+                if super::rect_contains(close, col, row) {
+                    self.hunk_peek = None;
+                } else if super::rect_contains(revert, col, row) {
+                    self.hunk_peek = None;
+                    self.editor.cursor_row = line;
+                    self.editor.cursor_col = 0;
+                    self.revert_hunk_at_caret_now();
+                } else if super::rect_contains(stage, col, row) {
+                    // Retiring the peek on stage is what VS Code does, and it
+                    // sidesteps re-deriving a half-staged mark.
+                    self.hunk_peek = None;
+                    self.editor.cursor_row = line;
+                    self.editor.cursor_col = 0;
+                    self.stage_hunk_at_caret();
+                }
+                true
+            }
+            MouseEventKind::ScrollDown if inside => {
+                if let Some(peek) = self.hunk_peek.as_mut() {
+                    peek.scroll_by(3);
+                }
+                true
+            }
+            MouseEventKind::ScrollUp if inside => {
+                if let Some(peek) = self.hunk_peek.as_mut() {
+                    peek.scroll_by(-3);
+                }
+                true
+            }
+            // A press on the peek's body is the peek's; a right-click
+            // elsewhere still opens the menus under it.
+            MouseEventKind::Down(_) => inside,
+            _ => false,
+        }
     }
 
     pub(super) fn refresh_after_hunk_op(&mut self) {
@@ -4729,6 +5332,32 @@ impl App {
             .find(|e| e.diff.is_none() && e.path.as_deref() == Some(path))
             .map_or(encoding_rs::UTF_8, |e| e.encoding)
     }
+
+    /// The encoding a diff of `path` should read its bytes in: the open tab's
+    /// choice, and otherwise what opening the file would pick — a byte-order
+    /// mark excepted, which `decode_blob` weighs first anyway.
+    pub(super) fn diff_text_encoding(&self, path: &Path) -> &'static encoding_rs::Encoding {
+        match self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .find(|e| e.diff.is_none() && e.path.as_deref() == Some(path))
+        {
+            Some(tab) => tab.encoding,
+            None => patch_text_encoding(path),
+        }
+    }
+
+    /// A whole-repository patch (`git diff --staged`, `git diff <branch>`,
+    /// `git diff HEAD~1`) as text: decoded a `diff --git` section at a time by
+    /// [`decoded_patch`], each file's section in that file's encoding. Paths in
+    /// it are relative to the repository top, which is not the root Source
+    /// Control shows when that root is a folder inside a repo (#1242).
+    fn decoded_repo_patch(&self, raw: &[u8]) -> String {
+        let root = self.scm_root();
+        let top = crate::git::repo_toplevel(&root).unwrap_or_else(|| root.clone());
+        decoded_patch(&top, raw, |p| self.diff_text_encoding(p))
+    }
 }
 
 /// `path` as git names it in the repository at `root`: relative, with `/`
@@ -4751,4 +5380,352 @@ pub(super) fn relative_to_repo(path: &Path, root: &Path) -> Option<String> {
             .collect::<Vec<_>>()
             .join("/"),
     )
+}
+
+/// Flatten multi-line `git apply` errors with `"; "` for single-line status bar
+/// display so lines do not run together (`list.txt:1error:`) (#1090). The full
+/// multi-line error is already logged to `OUTPUT › Git`.
+fn format_git_patch_error(err: &str) -> String {
+    err.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn diff_prev_right(rows: &[crate::diff::DiffRow], idx: usize) -> Option<usize> {
+    use crate::diff::DiffRow;
+    rows[..idx].iter().rev().find_map(|r| match *r {
+        DiffRow::Equal { right, .. }
+        | DiffRow::Added { right }
+        | DiffRow::Replaced { right, .. } => Some(right),
+        DiffRow::Removed { .. } => None,
+    })
+}
+
+fn diff_next_right(rows: &[crate::diff::DiffRow], idx: usize) -> Option<usize> {
+    use crate::diff::DiffRow;
+    rows.get(idx + 1..)?.iter().find_map(|r| match *r {
+        DiffRow::Equal { right, .. }
+        | DiffRow::Added { right }
+        | DiffRow::Replaced { right, .. } => Some(right),
+        DiffRow::Removed { .. } => None,
+    })
+}
+
+fn diff_prev_left(rows: &[crate::diff::DiffRow], idx: usize) -> Option<usize> {
+    use crate::diff::DiffRow;
+    rows[..idx].iter().rev().find_map(|r| match *r {
+        DiffRow::Equal { left, .. }
+        | DiffRow::Removed { left }
+        | DiffRow::Replaced { left, .. } => Some(left),
+        DiffRow::Added { .. } => None,
+    })
+}
+
+fn diff_next_left(rows: &[crate::diff::DiffRow], idx: usize) -> Option<usize> {
+    use crate::diff::DiffRow;
+    rows.get(idx + 1..)?.iter().find_map(|r| match *r {
+        DiffRow::Equal { left, .. }
+        | DiffRow::Removed { left }
+        | DiffRow::Replaced { left, .. } => Some(left),
+        DiffRow::Added { .. } => None,
+    })
+}
+
+/// Widen `(lo, hi)` to its enclosing contiguous change run in `rows`.
+struct EditorHunkContext {
+    rel: String,
+    abs: PathBuf,
+    diff: Box<crate::widgets::diff::DiffData>,
+    range: (usize, usize),
+    /// The row the context was asked for: the caret's, or the change bar the
+    /// pointer clicked.
+    anchor: usize,
+}
+
+fn enclosing_change_run(rows: &[crate::diff::DiffRow], (lo, hi): (usize, usize)) -> (usize, usize) {
+    let is_change =
+        |i: usize| !matches!(rows.get(i), Some(crate::diff::DiffRow::Equal { .. }) | None);
+    let mut s = lo.min(rows.len().saturating_sub(1));
+    while s > 0 && is_change(s - 1) {
+        s -= 1;
+    }
+    let mut e = hi.min(rows.len().saturating_sub(1));
+    while e + 1 < rows.len() && is_change(e + 1) {
+        e += 1;
+    }
+    (s, e)
+}
+
+/// Whether `enc` is one of the UTF-16s. Hunk actions refuse them: `git apply`
+/// parses a patch's structural lines (`---`, `@@`) as plain bytes, and every
+/// UTF-16 unit of ASCII text carries a NUL, so no patch for UTF-16 content
+/// is readable by git at all (#1242).
+fn is_utf16(enc: &'static encoding_rs::Encoding) -> bool {
+    enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE
+}
+
+/// A patch from git — `git show`'s whole commit (header, message, diffstat,
+/// patch) or a whole-repository `git diff` — as text. The text git writes
+/// about itself is UTF-8, but every `diff --git` section quotes one file's
+/// bytes in *that file's* encoding, so the patch is decoded a section at a
+/// time, each in the encoding its file's tab uses. One reading for the whole
+/// patch turned every Cyrillic line of a legacy-encoded file into replacement
+/// characters, and a patch is nothing but its files' bytes: a commit carries
+/// as many encodings as it touches files (#1242). A section whose file no
+/// encoding here can read keeps the lossy reading it had.
+pub(super) fn decoded_patch(
+    root: &Path,
+    raw: &[u8],
+    enc_of: impl Fn(&Path) -> &'static encoding_rs::Encoding,
+) -> String {
+    // Split on the section headers rather than decode and search: whether a
+    // byte sequence is a section header is a question about bytes, and the
+    // encoding to decode the rest with is what the header answers.
+    let mut sections: Vec<Vec<u8>> = vec![Vec::new()];
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            sections.push(Vec::new());
+        }
+        if let Some(last) = sections.last_mut() {
+            last.extend_from_slice(line);
+        }
+    }
+    let mut out = String::new();
+    for (i, section) in sections.iter().enumerate() {
+        let text = match i {
+            0 => String::from_utf8_lossy(section).into_owned(),
+            _ => {
+                let enc =
+                    patch_path(section).map_or(encoding_rs::UTF_8, |rel| enc_of(&root.join(rel)));
+                crate::widgets::editor::decode_blob(section, enc)
+                    .unwrap_or_else(|| String::from_utf8_lossy(section).into_owned())
+            }
+        };
+        out.push_str(&text);
+    }
+    out
+}
+
+/// The path a `diff --git a/<old> b/<new>` section is about: the new name, or
+/// the old one where there is no `b/` to read. `None` for a header this can't
+/// name a file from, which leaves the section on the UTF-8 reading it had.
+fn patch_path(section: &[u8]) -> Option<String> {
+    // Only the header line, which is structural and therefore ASCII: the
+    // bytes below it are the file's, and asking whether THOSE are UTF-8 is
+    // the very question this answers.
+    let end = section
+        .iter()
+        .position(|b| *b == b'\n')
+        .unwrap_or(section.len());
+    let line = std::str::from_utf8(&section[..end]).ok()?;
+    let rest = line.strip_prefix("diff --git ")?;
+    let side = match rest.rsplit_once(" b/") {
+        Some((_, to)) => to,
+        None => rest.strip_prefix("a/").unwrap_or(rest),
+    }
+    .trim_end();
+    // git quotes a path holding anything it considers unusual, the name
+    // escaped as octal bytes — the same quoting porcelain prints.
+    let side = if side.starts_with('"') {
+        crate::git::unquote_porcelain_path(side)
+    } else {
+        side.to_string()
+    };
+    (!side.is_empty()).then_some(side)
+}
+
+/// The encoding a patch's section for `path` reads in when the app is not
+/// available to ask its tabs: what opening the file would pick. It differs
+/// from [`App::diff_text_encoding`] only for a tab whose hand-picked encoding
+/// has yet to be remembered, which `reopen_with_encoding` does at once.
+pub(super) fn patch_text_encoding(path: &Path) -> &'static encoding_rs::Encoding {
+    crate::file_encoding::declared_for(path, &crate::editorconfig::for_file(path))
+        .map_or(encoding_rs::UTF_8, |c| c.encoding)
+}
+
+/// `rel` at HEAD, decoded the way a tab in `enc` decodes the file. UTF-8
+/// keeps the raw read it has always had: there its blob is the text,
+/// byte-order mark and all.
+fn decoded_head(
+    root: &Path,
+    rel: &str,
+    enc: &'static encoding_rs::Encoding,
+) -> Result<String, String> {
+    if enc == encoding_rs::UTF_8 {
+        return crate::git::read_file_at_head(root, rel);
+    }
+    crate::git::read_bytes_at_head(root, rel).and_then(|b| {
+        crate::widgets::editor::decode_blob(&b, enc)
+            .ok_or_else(|| format!("{rel} at HEAD is not {}", enc.name()))
+    })
+}
+
+/// Stage 0 (the merged index entry) of `rel`, decoded the way a tab in `enc`
+/// decodes the file. `None` for the same cases the UTF-8 read errored on:
+/// the path isn't in the index, or its bytes aren't `enc` text.
+fn decoded_index(root: &Path, rel: &str, enc: &'static encoding_rs::Encoding) -> Option<String> {
+    if enc == encoding_rs::UTF_8 {
+        return crate::git::read_bytes_at_stage(root, rel, 0)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+    }
+    crate::git::read_bytes_at_index(root, rel)
+        .ok()
+        .flatten()
+        .and_then(|b| crate::widgets::editor::decode_blob(&b, enc))
+}
+
+/// The file on disk, decoded the way a tab in `enc` decodes it.
+fn decoded_disk(path: &Path, enc: &'static encoding_rs::Encoding) -> Option<String> {
+    if enc == encoding_rs::UTF_8 {
+        return std::fs::read_to_string(path).ok();
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| crate::widgets::editor::decode_blob(&b, enc))
+}
+
+/// Build a Stage patch (`index -> working tree`) restricted to the hunk or
+/// selection `(range, sel)` in `head_wt` (#1090).
+fn build_stage_patch_from_index(
+    rel: &str,
+    head_wt: &crate::widgets::diff::DiffData,
+    idx_wt: &crate::widgets::diff::DiffData,
+    range: (usize, usize),
+    sel: Option<(usize, usize)>,
+) -> Option<String> {
+    use crate::diff::DiffRow;
+    let (hunk_s, hunk_e) = enclosing_change_run(&head_wt.rows, range);
+    let wt_prev_eq = head_wt.rows[..hunk_s].iter().rev().find_map(|r| match *r {
+        DiffRow::Equal { right, .. } => Some(right),
+        _ => None,
+    });
+    let wt_next_eq = head_wt.rows.get(hunk_e + 1..).and_then(|tail| {
+        tail.iter().find_map(|r| match *r {
+            DiffRow::Equal { right, .. } => Some(right),
+            _ => None,
+        })
+    });
+    let min_wt = wt_prev_eq.map(|r| r + 1).unwrap_or(0);
+    let max_wt = wt_next_eq.unwrap_or(head_wt.right_lines.len());
+    let in_wt_gap = |i: usize| {
+        wt_prev_eq.is_none_or(|p| diff_prev_right(&idx_wt.rows, i).is_some_and(|pr| pr >= p))
+            && wt_next_eq.is_none_or(|n| diff_next_right(&idx_wt.rows, i).is_some_and(|nr| nr <= n))
+    };
+
+    if let Some((sel_s, sel_e)) = sel {
+        let mut sel_wt_lines: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut sel_removed_texts: Vec<&str> = Vec::new();
+        for row in &head_wt.rows[sel_s..=sel_e.min(head_wt.rows.len().saturating_sub(1))] {
+            match *row {
+                DiffRow::Added { right } | DiffRow::Replaced { right, .. } => {
+                    sel_wt_lines.insert(right);
+                }
+                DiffRow::Removed { left } => {
+                    sel_removed_texts.push(head_wt.left_lines[left].as_str());
+                }
+                DiffRow::Equal { .. } => {}
+            }
+        }
+        idx_wt.patch_for_selected_rows(rel, false, |i| match idx_wt.rows[i] {
+            DiffRow::Added { right } | DiffRow::Replaced { right, .. } => {
+                sel_wt_lines.contains(&right)
+            }
+            DiffRow::Removed { left } => {
+                if !in_wt_gap(i) {
+                    return false;
+                }
+                let text = idx_wt.left_lines[left].as_str();
+                if let Some(pos) = sel_removed_texts.iter().position(|&t| t == text) {
+                    sel_removed_texts.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            DiffRow::Equal { .. } => false,
+        })
+    } else {
+        idx_wt.patch_for_selected_rows(rel, false, |i| match idx_wt.rows[i] {
+            DiffRow::Added { right } | DiffRow::Replaced { right, .. } => {
+                right >= min_wt && right < max_wt
+            }
+            DiffRow::Removed { .. } => in_wt_gap(i),
+            DiffRow::Equal { .. } => false,
+        })
+    }
+}
+
+/// Build an Unstage patch (`HEAD -> index`, applied with `-R`) restricted to
+/// the hunk or selection `(range, sel)` in `head_wt` (#1090).
+fn build_unstage_patch_from_index(
+    rel: &str,
+    head_wt: &crate::widgets::diff::DiffData,
+    head_idx: &crate::widgets::diff::DiffData,
+    range: (usize, usize),
+    sel: Option<(usize, usize)>,
+) -> Option<String> {
+    use crate::diff::DiffRow;
+    let (hunk_s, hunk_e) = enclosing_change_run(&head_wt.rows, range);
+    let head_prev_eq = head_wt.rows[..hunk_s].iter().rev().find_map(|r| match *r {
+        DiffRow::Equal { left, .. } => Some(left),
+        _ => None,
+    });
+    let head_next_eq = head_wt.rows.get(hunk_e + 1..).and_then(|tail| {
+        tail.iter().find_map(|r| match *r {
+            DiffRow::Equal { left, .. } => Some(left),
+            _ => None,
+        })
+    });
+    let min_head = head_prev_eq.map(|l| l + 1).unwrap_or(0);
+    let max_head = head_next_eq.unwrap_or(head_wt.left_lines.len());
+    let in_head_gap = |i: usize| {
+        head_prev_eq.is_none_or(|p| diff_prev_left(&head_idx.rows, i).is_some_and(|pl| pl >= p))
+            && head_next_eq
+                .is_none_or(|n| diff_next_left(&head_idx.rows, i).is_some_and(|nl| nl <= n))
+    };
+
+    if let Some((sel_s, sel_e)) = sel {
+        let mut sel_head_lines: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut sel_added_texts: Vec<&str> = Vec::new();
+        for row in &head_wt.rows[sel_s..=sel_e.min(head_wt.rows.len().saturating_sub(1))] {
+            match *row {
+                DiffRow::Removed { left } | DiffRow::Replaced { left, .. } => {
+                    sel_head_lines.insert(left);
+                }
+                DiffRow::Added { right } => {
+                    sel_added_texts.push(head_wt.right_lines[right].as_str());
+                }
+                DiffRow::Equal { .. } => {}
+            }
+        }
+        head_idx.patch_for_selected_rows(rel, true, |i| match head_idx.rows[i] {
+            DiffRow::Removed { left } | DiffRow::Replaced { left, .. } => {
+                sel_head_lines.contains(&left)
+            }
+            DiffRow::Added { right } => {
+                if !in_head_gap(i) {
+                    return false;
+                }
+                let text = head_idx.right_lines[right].as_str();
+                if let Some(pos) = sel_added_texts.iter().position(|&t| t == text) {
+                    sel_added_texts.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            DiffRow::Equal { .. } => false,
+        })
+    } else {
+        head_idx.patch_for_selected_rows(rel, true, |i| match head_idx.rows[i] {
+            DiffRow::Removed { left } | DiffRow::Replaced { left, .. } => {
+                left >= min_head && left < max_head
+            }
+            DiffRow::Added { .. } => in_head_gap(i),
+            DiffRow::Equal { .. } => false,
+        })
+    }
 }

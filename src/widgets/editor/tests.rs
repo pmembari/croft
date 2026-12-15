@@ -1950,12 +1950,42 @@ fn git_gutter_marks_added_modified_and_deleted_lines() {
     e.set_git_head_lines(PathBuf::from("f.rs"), head(&["a", "b", "c", "d"]));
     e.refresh_git_marks();
     assert_eq!(e.git_mark_at(0), None, "unchanged line carries no mark");
-    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified));
-    assert_eq!(e.git_mark_at(2), Some(GitMark::Added));
+    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified { staged: false }));
+    assert_eq!(e.git_mark_at(2), Some(GitMark::Added { staged: false }));
     // `c` survives at line 3 with the deletion of `d` just below it.
-    assert_eq!(e.git_mark_at(3), Some(GitMark::Deleted));
+    assert_eq!(e.git_mark_at(3), Some(GitMark::Deleted { staged: false }));
 }
 
+/// Staging one of two changes used to leave the staged bar a line off. The
+/// staged pass counts lines in the index, and an unstaged deletion above the
+/// staged one moves every index line below onto its successor — so an
+/// unchanged line wore the dark-green `Added` bar, and the line that was
+/// actually staged wore nothing.
+#[test]
+fn a_staged_mark_follows_its_line_rather_than_its_index_number() {
+    let mut e = editor_with("a\nc\nINSERT\nd\ne\nf\ng");
+    let p = PathBuf::from("f.rs");
+    e.set_git_head_lines(p.clone(), head(&["a", "b", "c", "d", "e", "f", "g"]));
+    // The index holds a staged insertion of `INSERT` after `c`; above it, the
+    // buffer deleted `b`.
+    e.set_git_index_lines(p, head(&["a", "b", "c", "INSERT", "d", "e", "f", "g"]));
+    e.refresh_git_marks();
+    assert_eq!(
+        e.git_mark_at(2),
+        Some(GitMark::Added { staged: true }),
+        "the staged line carries its own bar"
+    );
+    assert_eq!(
+        e.git_mark_at(3),
+        None,
+        "the line the index number pointed at stays clean"
+    );
+    assert_eq!(
+        e.git_mark_at(1),
+        Some(GitMark::Deleted { staged: false }),
+        "the unstaged deletion still marks its boundary"
+    );
+}
 #[test]
 fn git_gutter_no_baseline_means_no_marks() {
     let mut e = editor_with("a\nb\nc");
@@ -1975,7 +2005,7 @@ fn git_gutter_recomputes_after_an_edit() {
     e.cursor_col = 1;
     e.insert_char('X');
     e.refresh_git_marks();
-    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified));
+    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified { staged: false }));
 }
 
 /// The provenance lens paints a bar in the seat's hue in the gutter's
@@ -8621,6 +8651,29 @@ fn open_line_splitting_and_line_ending_majority_detection_and_save() {
         .map(|(i, _)| i)
         .collect();
     assert_eq!(changed, [0]);
+}
+
+/// CP866, the DOS Cyrillic code page: reopening with it decodes the
+/// single-byte text, and saving it back writes the same bytes out.
+#[test]
+fn reopen_with_encoding_round_trips_cp866() {
+    use std::io::Write as _;
+    // "Привет" in CP866: А-П sit at 0x80..0x8F, а-п at 0xA0..0xAF, but
+    // р-я sit at 0xE0..0xEF — 0xB0..0xDF are the box-drawing chars. None
+    // of these bytes is valid UTF-8.
+    const CP866: &[u8] = b"\x8f\xe0\xa8\xa2\xa5\xe2\n";
+    let mut tmp = NamedTempFile::new().unwrap();
+    tmp.write_all(CP866).unwrap();
+    tmp.flush().unwrap();
+    let mut e = Editor::new();
+    e.open(tmp.path()).unwrap();
+    assert_ne!(e.lines[0], "Привет", "UTF-8 decode mangles the CP866 bytes");
+    e.reopen_with_encoding(encoding_rs::IBM866).unwrap();
+    assert_eq!(e.lines[0], "Привет", "CP866 decodes its own bytes");
+    assert_eq!(e.encoding, encoding_rs::IBM866);
+    assert!(!e.decode_lossy, "CP866 maps every byte to a character");
+    e.save_to_disk().unwrap();
+    assert_eq!(std::fs::read(tmp.path()).unwrap(), CP866);
 }
 
 /// The issue's bytes: windows-1252 for "Grüße aus Köln\nCafé crème\n".

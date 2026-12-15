@@ -77,6 +77,16 @@ runs it inside a folder's dev container.
 
 See **[CLI.md](docs/CLI.md)** for the commands you will reach for most; `croft --help` lists them all.
 
+## Additional features from croft+
+
+This fork integrates improvements originally developed in
+[AIG-Livny/croft](https://github.com/AIG-Livny/croft), including visual Git
+hunk previews, rendered commit patch views, partial-hunk staging, enhanced Git
+gutter states, CP866 text handling, Russian-keyboard shortcut support,
+TScript language support, and configurable AI navigator providers. These
+features extend the native editor; the optional Chromium experiment and
+graphical VS Code launcher remain separate.
+
 ## Collaboration
 
 `croft attach` keeps a session alive after you close the window, and lets other people join it.

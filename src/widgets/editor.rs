@@ -169,6 +169,32 @@ struct DiffInks {
     legible: Option<crate::theme::Tones>,
 }
 
+/// The diff fills a small hunk preview paints: the dark band a removed or
+/// added row wears, and the brighter fill of the characters inside it that
+/// actually changed. Derived from the diff views' own `DiffInks`, so a peek
+/// over a change bar and the diff tab speak one colour language.
+pub(crate) struct DiffTints {
+    pub(crate) removed_bg: Color,
+    pub(crate) added_bg: Color,
+    pub(crate) intraline_removed: Color,
+    pub(crate) intraline_added: Color,
+    /// The ink of a diff's own gutter — its line numbers, where a hunk
+    /// preview shows them.
+    pub(crate) gutter_fg: Color,
+}
+
+/// `DiffTints` for `theme`.
+pub(crate) fn diff_tints(theme: crate::theme::Theme) -> DiffTints {
+    let inks = diff_view::diff_inks(theme);
+    DiffTints {
+        removed_bg: inks.removed_bg,
+        added_bg: inks.added_bg,
+        intraline_removed: inks.intraline_removed,
+        intraline_added: inks.intraline_added,
+        gutter_fg: inks.gutter_fg,
+    }
+}
+
 /// Coarse classification of the most recent edit, used so consecutive
 /// `InsertChar` (or `MultiInsertChar`) ops coalesce into a single undo step
 /// (typing burst) but any other edit kind always opens a new step.
@@ -409,6 +435,9 @@ pub struct Editor {
     /// the app (read off the workspace git root once per file / HEAD change).
     /// `None` when the file is untracked, outside a repo, or not yet fetched.
     pub git_head_lines: Option<PackedLines>,
+    /// Index (staged) baseline for the git gutter: the index version's lines.
+    /// `None` when the file is untracked, outside a repo, or not in the index.
+    pub git_index_lines: Option<PackedLines>,
     /// The path `git_head_lines` was fetched for. The app refetches when this
     /// stops matching `path` (the tab switched files) so the gutter can never
     /// show another file's diff.
@@ -1082,6 +1111,11 @@ pub struct Editor {
     /// A pull request under review (#365): its files, checks and viewed
     /// marks. Read-only; the tab has no file behind it.
     pub pr_review: Option<crate::widgets::pr_review::PrReviewView>,
+    /// A commit's patch rendered like the hunk peek: the COMMITS graph's
+    /// click-through. Read-only; the tab has no file behind it, and the
+    /// rows carry their own line numbers, so the text path's gutter is
+    /// not drawn for it.
+    pub commit_patch: Option<crate::widgets::commit_patch::CommitPatchView>,
     /// A fleet run's results as tiles (#363).
     pub fleet: Option<crate::widgets::fleet::FleetView>,
     /// SARIF results viewer (#577): every result of a `.sarif` log, grouped
@@ -1194,6 +1228,7 @@ impl Editor {
             collab_synced_seq: 0,
             collab_doc_gen: 0,
             git_head_lines: None,
+            git_index_lines: None,
             git_baseline_for: None,
             git_marks: std::collections::HashMap::new(),
             git_marks_seq: u64::MAX,
@@ -1358,6 +1393,7 @@ impl Editor {
             log_reload_top: None,
             archive: None,
             pr_review: None,
+            commit_patch: None,
             fleet: None,
             sarif: None,
             merge: None,

@@ -953,6 +953,10 @@ impl App {
             self.handle_pr_review_key(key);
             return;
         }
+        if self.editor.commit_patch.is_some() {
+            self.handle_commit_patch_key(key);
+            return;
+        }
         if self.editor.fleet.is_some() {
             self.handle_fleet_key(key);
             return;
@@ -1236,10 +1240,11 @@ impl App {
                 // The server's trigger characters, and with quick
                 // suggestions a word begun, open the list (#929).
                 self.note_completion_typed(c);
-                // Parameter hints: `(` / `,` open or advance a call. Closing
+                // Parameter hints: `(` / `,` open or advance a call, and in
+                // tscript so does the space between its arguments. Closing
                 // (typing `)`, moving away, deleting) is handled by the tick's
                 // re-query, which also covers nested calls.
-                if is_signature_help_trigger(c) {
+                if self.signature_help_trigger(c) {
                     self.trigger_signature_help();
                 }
             }

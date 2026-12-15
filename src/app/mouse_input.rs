@@ -358,6 +358,24 @@ impl App {
             self.hover.request_id = None;
             return;
         }
+        // The hunk peek covers the editor: a pointer over its area is over
+        // the peek, not over the code behind it, so nothing there arms a
+        // hover dwell or keeps a hover popup — a tooltip for hidden code
+        // would read as the peek having something to say, and the peek has
+        // none.
+        if self
+            .hunk_peek
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.last_area, col, row))
+        {
+            self.hover.dwell.clear();
+            self.hover.popup = None;
+            self.hover.word = None;
+            self.hover.diagnostic = None;
+            self.hover.request_id = None;
+            self.blame_hover = None;
+            return;
+        }
         self.hover
             .dwell
             .on_move(std::time::Instant::now(), col, row);
@@ -412,6 +430,17 @@ impl App {
     /// timer doesn't have to be driven to test the resolution logic. Returns
     /// `true` when `self.hover.popup` changed synchronously.
     pub(super) fn hover_at_cell(&mut self, col: u16, row: u16) -> bool {
+        // A cell the hunk peek covers resolves no hover: the code under it
+        // is hidden, and its tooltip would land over the peek as if the
+        // peek itself had something to say. This also guards a dwell armed
+        // before the peek opened — a resting pointer, then a bar click.
+        if self
+            .hunk_peek
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.last_area, col, row))
+        {
+            return false;
+        }
         if let Some(hash) = self.editor.blame_commit_at(col, row) {
             self.hover_blame_card(col, row, hash.to_string());
             return false;
@@ -1276,6 +1305,13 @@ impl App {
             if matches!(m.kind, MouseEventKind::Up(_)) {
                 self.abandon_mouse_gestures(&m);
             }
+            return;
+        }
+        // The hunk peek sits over the editor without being modal: its three
+        // buttons answer presses, a press anywhere else retires it (and is
+        // swallowed, so it never also moves the caret), and the wheel
+        // scrolls its body — all before the editor sees the event.
+        if self.hunk_peek.is_some() && self.handle_hunk_peek_mouse(m.kind, m.column, m.row) {
             return;
         }
         // The history scrubber's slider (#371): a press on the track seeks
@@ -3467,6 +3503,13 @@ impl App {
                         self.poke_cursor();
                         return;
                     }
+                    // A click on a git change bar opens the hunk peek on
+                    // that hunk — VS Code's inline change — and a second
+                    // click on the same bar retires it. A bar with no mark
+                    // yet (git info still landing) keeps the plain caret.
+                    if m.modifiers.is_empty() && self.hunk_peek_click(m.column, m.row) {
+                        return;
+                    }
                     // A press on a line number selects that line, and a drag
                     // down the numbers selects whole lines, as in VS Code
                     // (#1570). It used to put the caret at column 1. Only
@@ -3749,6 +3792,8 @@ impl App {
                     } else if let Some(view) = self.editor.hex.as_mut() {
                         let rows = (view.layout.data_rows as usize).max(1);
                         view.scroll_by(3, rows);
+                    } else if let Some(view) = self.editor.commit_patch.as_mut() {
+                        view.scroll_by(3);
                     } else {
                         self.editor.scroll_down(3);
                     }
@@ -3825,6 +3870,8 @@ impl App {
                     } else if let Some(view) = self.editor.hex.as_mut() {
                         let rows = (view.layout.data_rows as usize).max(1);
                         view.scroll_by(-3, rows);
+                    } else if let Some(view) = self.editor.commit_patch.as_mut() {
+                        view.scroll_by(-3);
                     } else {
                         self.editor.scroll_up(3);
                     }
