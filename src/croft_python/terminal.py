@@ -34,12 +34,12 @@ class TerminalPane(Vertical):
         self.workspace = workspace
         self.master: int | None = None
         self.child_pid: int | None = None
-        self.screen = pyte.Screen(100, 25)
-        self.stream = pyte.Stream(self.screen)
-        self.dirty = True
+        self.terminal_screen = pyte.Screen(100, 25)
+        self.terminal_stream = pyte.Stream(self.terminal_screen)
+        self.terminal_dirty = True
 
     def compose(self):
-        yield Static("Starting local shell...", id="terminal-output")
+        yield Static("Starting local shell...", id="terminal-output", markup=False)
         yield Input(placeholder="Shell command (Enter to send)", id="terminal-command")
 
     def on_mount(self) -> None:
@@ -74,12 +74,12 @@ class TerminalPane(Vertical):
         if self.master is None:
             return
         cols, rows = max(cols, 20), max(rows, 5)
-        self.screen.resize(lines=rows, columns=cols)
+        self.terminal_screen.resize(lines=rows, columns=cols)
         try:
             fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         except OSError:
             pass
-        self.dirty = True
+        self.terminal_dirty = True
 
     def on_resize(self, _event) -> None:
         self.resize_pty(self.size.width - 2, self.size.height - 4)
@@ -101,14 +101,14 @@ class TerminalPane(Vertical):
                 break
 
     def _feed(self, output: str) -> None:
-        self.stream.feed(output)
-        self.dirty = True
+        self.terminal_stream.feed(output)
+        self.terminal_dirty = True
 
     def refresh_screen(self) -> None:
-        if not self.dirty:
+        if not self.terminal_dirty:
             return
-        self.dirty = False
-        display = "\n".join(self.screen.display)
+        self.terminal_dirty = False
+        display = "\n".join(self.terminal_screen.display)
         self.query_one("#terminal-output", Static).update(display)
 
     def send(self, content: str) -> None:
