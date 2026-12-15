@@ -1,0 +1,88 @@
+# Croft Python migration
+
+This migration uses the same conventions as
+[pmembari/tui-platform](https://github.com/pmembari/tui-platform):
+
+- **Hatchling** for packaging, a `src/` Python package, version from `__about__.py`,
+  test environment scripts and an installable console command.
+- **Textual** for local CSS-styled TUI widgets (matching tui-platform's
+  background, panel, controls, hover, focus and accent colors).
+- **Rocky Linux 9 minimal**, Python 3.12, a multi-stage wheel build and a
+  non-root runtime user in `Dockerfile`.
+- **No HTTP server, browser, localhost, Node.js or Rust compiler** to run
+  the new Python entry point.
+- The existing Rust implementation remains available in the repository
+  until critical editor capabilities have Python equivalents.
+
+## Install locally
+
+Python 3.11+ is required (Rocky Linux build uses Python 3.12).
+
+```sh
+cd ~/Desktop/p/P/croft
+python3 -m pip install -e .
+croft .
+# or:
+python3 -m croft_python .
+```
+
+For a Hatch-managed environment:
+
+```sh
+python3 -m pip install hatch
+hatch run test:test
+hatch run lint:check
+hatch run python -m croft_python .
+```
+
+For the Rocky container build:
+
+```sh
+docker build -t croft-python .
+docker run --rm -it -v "$PWD:/workspace" croft-python .
+```
+
+The bind mount is the only way this example container accesses the host
+workspace. Without it, the container filesystem is isolated.
+
+## Functional Python components
+
+| Component | State |
+| --- | --- |
+| Local file explorer | Implemented with Textual DirectoryTree |
+| UTF-8 editor | Implemented with TextArea; open, edit, save and file tabs |
+| File creation | Implemented (relative to workspace) |
+| Project-wide content search | Implemented (bounded Python scanner) |
+| Git status / diff / staging / commit | Implemented via local Git executable |
+| Integrated shell | Implemented with a local PTY + pyte, line-entry input |
+| Extension catalog | Reads bundled and user `extension.toml` manifests |
+| Theming | Textual CSS ported from TUI Platform |
+| Keyboard | Ctrl+S, Ctrl+N, Ctrl+B, Ctrl+J, Ctrl+Shift+F/G |
+| VS Code extension API execution | Not implemented |
+| LSP / language diagnostics / autocomplete | Not implemented |
+| DAP debugging | Not implemented |
+| Python notebook kernel integration | Not implemented |
+| Native PDF / raster and remote collaboration viewers | Not implemented |
+| Full-screen raw-key terminal applications (vim, htop) | Not yet supported |
+| Graphical Chromium/CEF surfaces and 100 FPS measurement | Not implemented |
+
+The Extensions page is intentionally labeled a **registry**, not a working
+VS Code extension host. The Run and Debug panel explains that adapters are
+still to be ported.
+
+## What to test
+
+1. Launch `croft .` and open a UTF-8 file in Explorer.
+2. Edit it, press Ctrl+S and confirm the file changed on disk.
+3. Create a file in the new-file input and inspect the file tree.
+4. Use Search to locate text in the workspace.
+5. Check Source Control, stage a change and commit to a test repository.
+6. Enter `pwd` in the integrated terminal and confirm the shell uses your
+   current workspace directory.
+7. Open Extensions to inspect Croft's bundled manifests.
+8. Exit with Ctrl+Q.
+
+Tests are local by design. Automatic GitHub Actions build workflows remain
+manual-only as requested. The Rust source is **not** removed prematurely,
+because deleting it today would erase functionality still awaiting a Python
+port. A later parity-gated migration can retire those sources after tests.

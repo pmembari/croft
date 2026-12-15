@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "croft-python"
+dynamic = ["version"]
+description = "Local VS Code-inspired terminal workbench using Python and Textual"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+dependencies = ["textual>=0.89,<9", "pyte>=0.8,<1"]
+
+[project.scripts]
+croft = "croft_python.cli:main"
+croft-python = "croft_python.cli:main"
+
+[project.urls]
+Source = "https://github.com/pmembari/croft"
+Documentation = "https://github.com/pmembari/croft/blob/main/docs/PYTHON_MIGRATION.md"
+
+[tool.hatch.version]
+path = "src/croft_python/__about__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/croft_python"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"assets/extensions" = "croft_python/bundled_extensions"
+
+[tool.hatch.envs.test]
+dependencies = ["pytest>=8,<10"]
+
+[tool.hatch.envs.test.scripts]
+test = "pytest -q tests/test_python_workspace.py tests/test_python_extensions.py"
+
+[tool.hatch.envs.lint]
+dependencies = ["ruff>=0.9,<1"]
+[tool.hatch.envs.lint.scripts]
+check = "ruff check src/croft_python tests/test_python_workspace.py tests/test_python_extensions.py"
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "src/croft_python", "assets/extensions", "pyproject.toml",
+  "README.md", "LICENSE", "tests/test_python_workspace.py",
+  "tests/test_python_extensions.py",
+]

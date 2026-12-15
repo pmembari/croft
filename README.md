@@ -1,3 +1,18 @@
+> **Python migration (Hatch + Textual + Rocky Linux):** The new local Python
+> workbench is available on `main` via `pip install -e .` and `croft .`.
+> It provides a native file explorer, editor, Git controls, search, bundled
+> extension registry and a PTY shell without a browser or localhost. This is
+> an **active migration, not full parity** with the Rust editor yet; LSP/DAP,
+> notebooks, graphical viewers, and VS Code extension execution remain
+> unported. The Rust implementation is retained below as a reference and
+> fallback until parity is verified. See [Python migration](docs/PYTHON_MIGRATION.md).
+>
+> ```bash
+> cd ~/Desktop/p/P/croft
+> python3 -m pip install -e .
+> croft .
+> ```
+
 <div align="center">
   <img src="docs/images/logo.png" alt="croft" width="180">
 
