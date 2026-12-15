@@ -211,7 +211,7 @@ pub fn compose_icon_svg(
         size.width().ceil().max(1.0) as u32,
         size.height().ceil().max(1.0) as u32,
     );
-    let (icon_w, icon_h) = fit_icon_dims(canvas_w, canvas_h, src_w, src_h);
+    let (icon_w, icon_h) = fit_chrome_svg_dims(canvas_w, canvas_h, src_w, src_h);
     let mut pixmap = resvg::tiny_skia::Pixmap::new(icon_w, icon_h)?;
     // Independent x/y scale fills the icon rect exactly; because `fit_icon_dims`
     // preserves the source aspect, the two factors are equal up to rounding, so
@@ -240,6 +240,24 @@ pub fn compose_icon_svg(
         bg,
         off_y_bias,
     ))
+}
+
+/// SVG codicons use a compact, predictable visual footprint: 70% of the
+/// smaller activity-button axis rather than the near-full-height raster hero
+/// sizing. The full canvas and Kitty hit geometry stay exactly the same.
+fn fit_chrome_svg_dims(canvas_w: u32, canvas_h: u32, src_w: u32, src_h: u32) -> (u32, u32) {
+    let cap_w = canvas_w.saturating_sub(2).max(1);
+    let cap_h = canvas_h.saturating_sub(2).max(1);
+    let limit = (canvas_w.min(canvas_h) * 7 / 10)
+        .max(1)
+        .min(cap_w)
+        .min(cap_h);
+    let (src_w, src_h) = (src_w.max(1), src_h.max(1));
+    if src_w >= src_h {
+        (limit, (limit * src_h / src_w).max(1))
+    } else {
+        ((limit * src_w / src_h).max(1), limit)
+    }
 }
 
 /// Size the glyph to a square-ish area inside the canvas while preserving the
@@ -1629,6 +1647,14 @@ mod tests {
         assert!(debug.get_pixel(40, 124).0[3] >= 0xc0, "bug body opaque");
         assert!(debug.get_pixel(48, 32).0[3] >= 0xc0, "play triangle opaque");
         assert_eq!(debug.get_pixel(0, 0).0[3], 0x00, "debug corner transparent");
+    }
+
+    #[test]
+    fn chrome_svg_icons_are_compact_and_keep_their_aspect() {
+        assert_eq!(fit_chrome_svg_dims(40, 40, 16, 16), (28, 28));
+        assert_eq!(fit_chrome_svg_dims(40, 40, 16, 8), (28, 14));
+        assert_eq!(fit_chrome_svg_dims(40, 40, 8, 16), (14, 28));
+        assert_eq!(fit_chrome_svg_dims(40, 20, 16, 16), (14, 14));
     }
 
     /// SVG codicon composition handles Inactive/Hovered/Active states, custom
